@@ -26,6 +26,7 @@ pub(crate) const HOOK_ARG: &str = "--hook";
 const DEFAULT_STOP_WAIT_SECS: u64 = 240;
 const MAX_COMPLETED_KEPT: usize = 64;
 const MAX_CURSOR_IDS: usize = 256;
+const CURSOR_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -304,6 +305,18 @@ fn save_cursor(path: &Path, cursor: &mut CursorFile) {
     atomic_write_json(path, cursor);
 }
 
+fn prune_stale_cursor(path: &Path, now: SystemTime, ttl: Duration) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    let Ok(modified) = meta.modified() else {
+        return;
+    };
+    if now.duration_since(modified).is_ok_and(|age| age > ttl) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 fn collect_live_state(
     dir: &Path,
     normalized_targets: &[String],
@@ -312,6 +325,8 @@ fn collect_live_state(
     let Ok(entries) = std::fs::read_dir(dir) else {
         return (Vec::new(), Vec::new());
     };
+    let now = SystemTime::now();
+    let cursor_ttl = Duration::from_secs(CURSOR_TTL_SECS);
     let mut active = Vec::new();
     let mut completed = Vec::new();
     for entry in entries.flatten() {
@@ -319,6 +334,14 @@ fn collect_live_state(
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        if name.starts_with("cursor-")
+            && Path::new(name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        {
+            prune_stale_cursor(&path, now, cursor_ttl);
+            continue;
+        }
         if !name.starts_with("server-")
             || !Path::new(name)
                 .extension()
@@ -676,6 +699,22 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_cursor_files_are_pruned_while_fresh_ones_stay() {
+        let dir = temp_events_dir("prune");
+        let stale = dir.join("cursor-old.json");
+        std::fs::write(&stale, "{}").unwrap();
+        let future = SystemTime::now() + Duration::from_secs(60);
+        prune_stale_cursor(&stale, future, Duration::from_secs(10));
+        assert!(!stale.exists(), "stale cursor should be removed");
+
+        let fresh = dir.join("cursor-fresh.json");
+        std::fs::write(&fresh, "{}").unwrap();
+        prune_stale_cursor(&fresh, SystemTime::now(), Duration::from_secs(3600));
+        assert!(fresh.exists(), "fresh cursor should stay");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

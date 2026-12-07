@@ -392,9 +392,96 @@ fn programs_a_command_leaves_running_become_a_job() {
     // cmd starts ping and exits: the command is done, ping isn't.
     let r = c.bash("cmd //c 'start /b ping -n 30 127.0.0.1 >nul'; echo started");
     assert!(r.starts_with("started\n"), "{r}");
-    let id = parse_job_id(&r, "still running: background job ");
+    assert!(r.to_ascii_lowercase().contains("ping.exe"), "{r}");
+    assert!(r.contains("tracked as daemon"), "{r}");
+    let id = parse_job_id(&r, "background job ");
+    // Adopted leftovers are tracked as daemons so default bash_wait doesn't block on them,
+    // while `include_daemons: true` lets agents inspect them.
+    let (w_default, err) = c.call("bash_wait", &json!({"wait_ms": 0}));
+    assert!(
+        !err && w_default == "no active background jobs",
+        "{w_default}"
+    );
+    let (w_all, err) = c.call("bash_wait", &json!({"wait_ms": 0, "include_daemons": true}));
+    assert!(!err && w_all.contains(&format!("[job {id}]")), "{w_all}");
     let (r, _) = c.call("bash_kill", &json!({"id": id}));
     assert!(r.contains("(stopped)"), "{r}");
+}
+
+#[test]
+fn cwd_override_runs_without_mutating_session_cwd_and_rejects_missing_dir() {
+    let dir = TempDir::new("cwd-override");
+    let sub = dir.path().join("sub-project");
+    std::fs::create_dir_all(&sub).unwrap();
+    let mut c = Client::start(dir.path());
+
+    let (r, err) = c.call(
+        "bash",
+        &json!({"command": "basename \"$PWD\"", "cwd": "sub-project"}),
+    );
+    assert!(!err && r.starts_with("sub-project\n"), "{r}");
+    // Session cwd was not mutated by the scoped `cwd` call.
+    let after = c.bash("basename \"$PWD\"");
+    assert!(
+        after.starts_with(&format!(
+            "{}\n",
+            dir.path().file_name().unwrap().to_string_lossy()
+        )),
+        "{after}"
+    );
+    let (bad, err) = c.call("bash", &json!({"command": "pwd", "cwd": "does-not-exist"}));
+    assert!(err && bad.contains("does not exist"), "{bad}");
+}
+
+#[test]
+fn parallel_cwd_scoped_calls_run_concurrently() {
+    let dir = TempDir::new("parallel-cwd");
+    std::fs::create_dir_all(dir.path().join("a")).unwrap();
+    std::fs::create_dir_all(dir.path().join("b")).unwrap();
+    let mut c = Client::start(dir.path());
+
+    let started = Instant::now();
+    c.next += 1;
+    let id1 = c.next;
+    c.send(&json!({
+        "jsonrpc": "2.0",
+        "id": id1,
+        "method": "tools/call",
+        "params": {"name": "bash", "arguments": {"command": "sleep 0.9; basename \"$PWD\"", "cwd": "a"}}
+    }));
+    c.next += 1;
+    let id2 = c.next;
+    c.send(&json!({
+        "jsonrpc": "2.0",
+        "id": id2,
+        "method": "tools/call",
+        "params": {"name": "bash", "arguments": {"command": "sleep 0.9; basename \"$PWD\"", "cwd": "b"}}
+    }));
+
+    let mut got = std::collections::HashMap::new();
+    while got.len() < 2 {
+        let mut line = String::new();
+        assert!(c.stdout.read_line(&mut line).unwrap() > 0, "server closed");
+        let msg: Value = serde_json::from_str(&line).unwrap();
+        if let Some(id) = msg["id"].as_u64()
+            && (id == id1 || id == id2)
+        {
+            let text: String = msg["result"]["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|x| x["text"].as_str())
+                .collect();
+            got.insert(id, text);
+        }
+    }
+    let elapsed = started.elapsed();
+    assert!(got[&id1].starts_with("a\n"), "{:?}", got[&id1]);
+    assert!(got[&id2].starts_with("b\n"), "{:?}", got[&id2]);
+    assert!(
+        elapsed < Duration::from_millis(1600),
+        "expected concurrent execution (< 1.6s), took {elapsed:?}"
+    );
 }
 
 #[test]

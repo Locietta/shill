@@ -184,6 +184,15 @@ pub(crate) fn push_args(
                 .zip(patterns)
                 .map(|(a, pattern)| if pattern { a } else { map_tool_arg(&a).unwrap_or(a) })
                 .collect()
+        } else if program
+            .file_stem()
+            .is_some_and(|s| s.eq_ignore_ascii_case("tar"))
+        {
+            // shill: Windows' bsdtar takes archive paths (including new output archives in
+            // `tar -cf /c/.../out.tar` whose parent dir exists) as Windows paths.
+            args.into_iter()
+                .map(|a| map_tool_arg(&a).unwrap_or(a))
+                .collect()
         } else {
             // Other programs get a `/c/...` argument as the Windows path only when it names
             // something that exists (`python /d/work/solve.py`, as Git Bash would pass it):

@@ -1,35 +1,59 @@
 # Installs shill from its release zip (shill-windows-x64.zip) for the current user.
 #
-#   powershell -ExecutionPolicy Bypass -File install-windows.ps1 -Zip shill-windows-x64.zip [-AddToPath] [-ClaudeCode] [-Mcp codex,gemini,claude]
+#   powershell -ExecutionPolicy Bypass -File install-windows.ps1 -Zip shill-windows-x64.zip [-AddToPath] [-ClaudeCode] [-Antigravity] [-Mcp codex,gemini,claude]
+#   powershell -ExecutionPolicy Bypass -File install-windows.ps1 -Uninstall
 #
 # - Unpacks to %LOCALAPPDATA%\Programs\shill (replacing an earlier install).
 # - -AddToPath puts that folder on the user PATH (new terminals only).
 # - -ClaudeCode points Claude Code's Bash tool at shill: CLAUDE_CODE_GIT_BASH_PATH (and
 #   CLAUDE_CODE_USE_POWERSHELL_TOOL=0, so Bash is the shell tool) in the "env" of
 #   ~\.claude\settings.json, merged with what is there; the old file is kept as .bak.
+# - -Antigravity registers shill's MCP server in ~\.gemini\config\mcp_config.json and
+#   background-job lifecycle hooks (`shill.exe --hook pre-invocation|stop`) in
+#   ~\.gemini\config\hooks.json; old files are kept as .bak.
 # - -Mcp registers shill's MCP server (`bash.exe --mcp`) with Codex CLI (~\.codex\config.toml),
 #   Gemini CLI (~\.gemini\settings.json) and/or Claude Desktop
 #   (%APPDATA%\Claude\claude_desktop_config.json): harnesses whose own shell is PowerShell,
 #   and a chat client with none. (Claude Desktop reads it when it starts.)
 #   Each tool call may take up to 11 minutes (shill caps wait_ms/timeout_ms at 10). Approval settings
 #   are left to the client. The old file is kept as .bak.
-# Nothing else is touched. Uninstall: delete the folder, the PATH entry, and the added keys.
+# - -Uninstall removes the install folder and its user PATH entry.
 
 param(
-    [Parameter(Mandatory)] [string] $Zip,
+    [string] $Zip,
     [switch] $AddToPath,
     [switch] $ClaudeCode,
+    [switch] $Antigravity,
+    [switch] $Uninstall,
     # codex, gemini, claude (Claude Desktop), comma-separated.
     [string[]] $Mcp = @(),
-    # Overrides (for tests): where to install, and which Claude Code settings file.
+    # Overrides (for tests): where to install, and which client settings files to update.
     [string] $Destination = (Join-Path $env:LOCALAPPDATA 'Programs\shill'),
     [string] $SettingsFile = (Join-Path $HOME '.claude\settings.json'),
     [string] $CodexConfig = (Join-Path $HOME '.codex\config.toml'),
     [string] $GeminiSettings = (Join-Path $HOME '.gemini\settings.json'),
-    [string] $ClaudeDesktopConfig = (Join-Path $env:APPDATA 'Claude\claude_desktop_config.json')
+    [string] $ClaudeDesktopConfig = (Join-Path $env:APPDATA 'Claude\claude_desktop_config.json'),
+    [string] $AntigravityMcpConfig = (Join-Path $HOME '.gemini\config\mcp_config.json'),
+    [string] $AntigravityHooksConfig = (Join-Path $HOME '.gemini\config\hooks.json')
 )
 
 $ErrorActionPreference = 'Stop'
+
+if ($Uninstall) {
+    if (Test-Path $Destination) {
+        Remove-Item -Recurse -Force $Destination
+        "removed: $Destination"
+    }
+    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    if ($userPath) {
+        $parts = @($userPath -split ';' | Where-Object { $_ -and ($_ -ine $Destination) })
+        [Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'User')
+    }
+    "uninstalled shill (any harness settings .bak files remain untouched)"
+    exit 0
+}
+
+if (-not $Zip) { throw "-Zip is required unless -Uninstall is passed" }
 # `-Mcp codex,gemini` arrives as one string through -File.
 $Mcp = @($Mcp | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim().ToLower() } | Where-Object { $_ })
 foreach ($m in $Mcp) { if ($m -notin 'codex', 'gemini', 'claude') { throw "-Mcp: unknown client '$m' (codex, gemini, claude)" } }
@@ -124,4 +148,29 @@ if ($Mcp -contains 'gemini') {
 if ($Mcp -contains 'claude') {
     Add-JsonMcpServer $ClaudeDesktopConfig @{}
     "Claude Desktop: shill's MCP server added to $ClaudeDesktopConfig (restart Claude Desktop)"
+}
+
+if ($Antigravity) {
+    Add-JsonMcpServer $AntigravityMcpConfig @{}
+    New-Item -ItemType Directory -Force (Split-Path $AntigravityHooksConfig) | Out-Null
+    $hooks = if (Test-Path $AntigravityHooksConfig) {
+        Copy-Item $AntigravityHooksConfig "$AntigravityHooksConfig.bak" -Force
+        Get-Content -Raw $AntigravityHooksConfig | ConvertFrom-Json
+    } else { [pscustomobject]@{} }
+    $entry = [pscustomobject]@{
+        PreInvocation = @([pscustomobject]@{
+            type = 'command'
+            command = "`"$shill`" --hook pre-invocation"
+            timeout = 10
+        })
+        Stop = @([pscustomobject]@{
+            type = 'command'
+            command = "`"$shill`" --hook stop"
+            timeout = 260
+        })
+    }
+    if ($hooks.PSObject.Properties['shill-background-jobs']) { $hooks.'shill-background-jobs' = $entry }
+    else { $hooks | Add-Member -NotePropertyName 'shill-background-jobs' -NotePropertyValue $entry }
+    [IO.File]::WriteAllText($AntigravityHooksConfig, ($hooks | ConvertTo-Json -Depth 32), (New-Object Text.UTF8Encoding $false))
+    "Antigravity: MCP server ($AntigravityMcpConfig) and lifecycle hooks ($AntigravityHooksConfig) configured"
 }

@@ -61,22 +61,27 @@ shill's `bash` tool instead of PowerShell or cmd: Unix commands, scripts and Mak
 there as on Linux ({tools}), and `apply_patch` \
 edits files (patch on stdin or as an argument). `C:/x` and `/c/x` paths both work; there is \
 no sudo or apt; `msvc-env` loads Visual Studio's C/C++ tools. The working directory and \
-exported variables, functions, aliases and options carry over between calls. Commands that \
+exported variables, functions, aliases and options carry over between calls. Pass `cwd` to \
+run a command in another directory without changing the session cwd; read-only inspection \
+commands and `cwd`-scoped calls run in parallel without blocking each other. Commands that \
 run past `wait_ms` (default 120000) automatically move to the background instead of being \
 killed (pass explicit `timeout_ms` for a hard kill limit). Use `run_in_background` to start \
 parallel jobs or servers (set `is_daemon: true` for long-lived servers), `bash_wait` to wait \
-for any/all background jobs without polling, `bash_output` to read incremental output, and \
-`bash_kill` to stop a job.";
+for any/all background jobs without polling (pass `wait_ms: 0, include_daemons: true` to list \
+all active jobs including daemons), `bash_output` to read incremental output, and `bash_kill` \
+to stop a job.";
 
 /// The `bash` tool's description; `{tools}` is what [`tools_here`] says.
 const BASH_DESCRIPTION: &str = "\
 Run a command in Bash on this Windows machine (shill, native Bash with apply_patch, {tools}). \
 Use it instead of PowerShell or cmd for shell work. Returns stdout, stderr and the exit code. \
 The working directory, exported variables, functions, aliases and options carry over to the \
-next call. If still running after `wait_ms` (default 120000, max 600000), the command is \
-automatically moved to the background and its job id is returned instead of being killed. \
-Pass `timeout_ms` to enforce a hard kill deadline. Set `run_in_background` to return a job \
-id immediately (`is_daemon: true` for servers/watchers that should not block `bash_wait`).";
+next call (or pass `cwd` to run in another folder without mutating the session cwd; read-only \
+and `cwd`-scoped calls can run in parallel). If still running after `wait_ms` (default 120000, \
+max 600000), the command is automatically moved to the background and its job id is returned \
+instead of being killed. Pass `timeout_ms` to enforce a hard kill deadline. Set \
+`run_in_background` to return a job id immediately (`is_daemon: true` for servers/watchers \
+that should not block `bash_wait`).";
 
 /// Programs agents reach for that may or may not be installed.
 const OPTIONAL_TOOLS: &[&str] = &[
@@ -126,6 +131,10 @@ fn detect_tools_here() -> String {
 pub struct BashArgs {
     /// The command, in Bash.
     pub command: String,
+    /// Optional working directory for this call only (does not change the session's cwd, and
+    /// allows concurrent execution across directories/worktrees).
+    #[serde(default)]
+    pub cwd: Option<String>,
     /// Milliseconds to wait before moving a still-running command to the background without
     /// killing it (default 120000 when `timeout_ms` is unset; max 600000).
     #[serde(default)]
@@ -240,6 +249,10 @@ pub struct WaitArgs {
     #[serde(default = "default_wait_ms")]
     #[schemars(default = "default_wait_ms", with = "i64")]
     pub wait_ms: u64,
+    /// When `ids` is omitted, also include active daemon jobs (combine with `wait_ms: 0` to
+    /// list all active background jobs including daemons).
+    #[serde(default)]
+    pub include_daemons: bool,
     /// Anything else the model sent, refused by name.
     #[serde(flatten)]
     #[schemars(skip)]
@@ -418,7 +431,7 @@ impl Server {
         let args = params.0;
         if let Some(refused) = reject_unknown_arguments(
             "bash",
-            "command, wait_ms, timeout_ms, run_in_background and is_daemon",
+            "command, cwd, wait_ms, timeout_ms, run_in_background and is_daemon",
             &["description"],
             &args.other,
         ) {
@@ -430,26 +443,56 @@ impl Server {
             .map(|ms| Duration::from_millis(ms.clamp(1, MAX_TIMEOUT_MS)));
         if args.run_in_background {
             return self
-                .start_job(&args.command, args.is_daemon, hard_timeout)
-                .await
-                .map_err(|e| io_error(&e));
+                .start_job(
+                    &args.command,
+                    args.cwd.as_deref(),
+                    args.is_daemon,
+                    hard_timeout,
+                )
+                .await;
         }
 
-        // One foreground command at a time: each starts where the last one left off.
-        let mut session = self.session.lock().await;
+        // Read-only commands and explicit `cwd`-scoped calls do not mutate session state, so we
+        // snapshot the session briefly, release the mutex, and let parallel calls run concurrently.
+        let isolated = args.cwd.is_some() || is_parallel_safe_readonly(&args.command);
+        let (mut session_guard, effective_cwd, env_snapshot, state_snapshot, note) = if isolated {
+            let mut session = self.session.lock().await;
+            let cwd = match args.cwd.as_deref() {
+                Some(raw) => match resolve_cwd_override(&session.cwd, raw) {
+                    Ok(dir) => dir,
+                    Err(msg) => return Ok(CallToolResult::error(vec![ContentBlock::text(msg)])),
+                },
+                None => session.cwd.clone(),
+            };
+            let env = session.env.clone();
+            let state = session.state.clone();
+            let note = session.note.take().unwrap_or_default();
+            drop(session);
+            (None, cwd, env, state, note)
+        } else {
+            let mut session = self.session.lock().await;
+            let cwd = session.cwd.clone();
+            let env = session.env.clone();
+            let state = session.state.clone();
+            let note = session.note.take().unwrap_or_default();
+            (Some(session), cwd, env, state, note)
+        };
+
         let files = self
-            .prepare_command_files(&args.command, &session.state)
+            .prepare_command_files(&args.command, &state_snapshot)
             .map_err(|e| io_error(&e))?;
 
         let started = Instant::now();
-        let cwd_str = display_path(&session.cwd);
+        let cwd_str = display_path(&effective_cwd);
+        let state_base = (!isolated).then_some(files.base.as_path());
         let (mut child, tree) = self
             .spawn(
-                &session,
+                &effective_cwd,
+                &env_snapshot,
                 &files.wrapper,
                 &files.out,
                 &files.err,
-                Some(&files.base),
+                state_base,
             )
             .map_err(|e| io_error(&e))?;
         let tree = Arc::new(tree);
@@ -505,8 +548,7 @@ impl Server {
         };
 
         if matches!(ended, Ended::Backgrounded) {
-            let note = session.note.take().unwrap_or_default();
-            drop(session);
+            drop(session_guard);
             let secs = started.elapsed().as_secs_f64();
             let out_bytes = std::fs::read(&files.out).unwrap_or_default();
             let err_bytes = std::fs::read(&files.err).unwrap_or_default();
@@ -541,22 +583,26 @@ impl Server {
         }
         let secs = started.elapsed().as_secs_f64();
 
-        // Carry the state over, if the command got as far as recording it.
-        if let Ok(cwd) = std::fs::read_to_string(&files.cwd) {
-            let cwd = PathBuf::from(cwd.trim_end_matches(['\r', '\n']));
-            if cwd.is_dir() {
-                session.cwd = cwd;
-                self.spool.set_cwd(&session.cwd);
+        // Carry the state over for serialized session commands, if the command recorded it.
+        let mut final_cwd = effective_cwd;
+        if let Some(ref mut session) = session_guard {
+            if let Ok(cwd) = std::fs::read_to_string(&files.cwd) {
+                let cwd = PathBuf::from(cwd.trim_end_matches(['\r', '\n']));
+                if cwd.is_dir() {
+                    session.cwd.clone_from(&cwd);
+                    final_cwd = cwd;
+                    self.spool.set_cwd(&session.cwd);
+                }
             }
-        }
-        if let Ok(env) = std::fs::read(&files.env) {
-            let env = parse_env(&env);
-            if !env.is_empty() {
-                session.env = env;
+            if let Ok(env) = std::fs::read(&files.env) {
+                let env = parse_env(&env);
+                if !env.is_empty() {
+                    session.env = env;
+                }
             }
-        }
-        if let Ok(state) = std::fs::read_to_string(&files.state) {
-            session.state = state;
+            if let Ok(state) = std::fs::read_to_string(&files.state) {
+                session.state = state;
+            }
         }
 
         let out = std::fs::read(&files.out).unwrap_or_default();
@@ -568,7 +614,7 @@ impl Server {
             Ended::Exited(code) => format!(
                 "exit {} · cwd {} · {secs:.1} s",
                 code.map_or_else(|| "?".into(), |c| c.to_string()),
-                display_path(&session.cwd)
+                display_path(&final_cwd)
             ),
             Ended::TimedOut => {
                 let effective_ms = hard_timeout.map_or(DEFAULT_WAIT_MS, |d| {
@@ -582,7 +628,7 @@ impl Server {
             Ended::Cancelled => "cancelled; the command was stopped".into(),
             Ended::Backgrounded => unreachable!(),
         };
-        let mut text = session.note.take().unwrap_or_default();
+        let mut text = note;
         text.push_str(&report(&out, &err, &footer));
 
         let left = if matches!(ended, Ended::Exited(_)) {
@@ -591,25 +637,33 @@ impl Server {
             0
         };
         if left > 0 {
+            let names = tree.remaining_names();
             let out_pos = file_len(&files.out);
             let err_pos = file_len(&files.err);
+            // Adopted leftovers (e.g. git credential helpers, compiler/build daemons, `start /b`)
+            // are tracked as daemons so they never stall default `bash_wait` or stop hooks.
             let id = self.register_background_job(BackgroundJobSpec {
                 child: None,
                 tree,
                 command: args.command.clone(),
-                cwd: display_path(&session.cwd),
-                is_daemon: args.is_daemon,
+                cwd: display_path(&final_cwd),
+                is_daemon: true,
                 started,
                 files,
                 out_pos,
                 err_pos,
                 hard_deadline: None,
             });
+            let who = if names.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", names.join(", "))
+            };
             let _ = write!(
                 text,
-                "\n{left} program(s) it started are still running: background job {id} \
-                 (bash_wait/bash_output to track them, bash_kill to stop them; they end with \
-                 this session). Use run_in_background for servers."
+                "\n{left} program(s) it started are still running{who}: background job {id} \
+                 (tracked as daemon; bash_output/bash_kill to inspect or stop; ends with this \
+                 session)."
             );
         } else {
             files.remove(out_cut, err_cut);
@@ -631,9 +685,12 @@ impl Server {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let args = params.0;
-        if let Some(refused) =
-            reject_unknown_arguments("bash_wait", "ids, mode and wait_ms", &[], &args.other)
-        {
+        if let Some(refused) = reject_unknown_arguments(
+            "bash_wait",
+            "ids, mode, wait_ms and include_daemons",
+            &[],
+            &args.other,
+        ) {
             return Ok(refused);
         }
         let mode_all = matches!(args.mode.unwrap_or_default(), WaitMode::All);
@@ -659,7 +716,8 @@ impl Server {
                     let mut selected: Vec<u32> = jobs
                         .iter()
                         .filter(|(_, j)| {
-                            !j.is_daemon && (j.finished.is_none() || !j.reported_finished)
+                            (!j.is_daemon || args.include_daemons)
+                                && (j.finished.is_none() || !j.reported_finished)
                         })
                         .map(|(&id, _)| id)
                         .collect();
@@ -907,17 +965,39 @@ impl Server {
     async fn start_job(
         &self,
         command: &str,
+        cwd_override: Option<&str>,
         is_daemon: bool,
         hard_timeout: Option<Duration>,
-    ) -> std::io::Result<CallToolResult> {
+    ) -> Result<CallToolResult, ErrorData> {
         let mut session = self.session.lock().await;
+        let effective_cwd = match cwd_override {
+            Some(raw) => match resolve_cwd_override(&session.cwd, raw) {
+                Ok(dir) => dir,
+                Err(msg) => return Ok(CallToolResult::error(vec![ContentBlock::text(msg)])),
+            },
+            None => session.cwd.clone(),
+        };
         let note = session.note.take().unwrap_or_default();
-        let files = self.prepare_command_files(command, &session.state)?;
-        let started = Instant::now();
-        let (child, tree) = self.spawn(&session, &files.wrapper, &files.out, &files.err, None)?;
-        let pid = child.id().unwrap_or(0);
-        let cwd_str = display_path(&session.cwd);
+        let env = session.env.clone();
+        let state = session.state.clone();
         drop(session);
+
+        let files = self
+            .prepare_command_files(command, &state)
+            .map_err(|e| io_error(&e))?;
+        let started = Instant::now();
+        let (child, tree) = self
+            .spawn(
+                &effective_cwd,
+                &env,
+                &files.wrapper,
+                &files.out,
+                &files.err,
+                None,
+            )
+            .map_err(|e| io_error(&e))?;
+        let pid = child.id().unwrap_or(0);
+        let cwd_str = display_path(&effective_cwd);
 
         let hard_deadline = hard_timeout.map(|d| started + d);
         let id = self.register_background_job(BackgroundJobSpec {
@@ -972,7 +1052,8 @@ impl Server {
 
     fn spawn(
         &self,
-        session: &Session,
+        cwd: &Path,
+        env: &[(String, String)],
         script: &Path,
         out: &Path,
         err: &Path,
@@ -984,16 +1065,15 @@ impl Server {
             .arg("-c")
             .arg(std::fs::read_to_string(script)?)
             .arg("bash");
-        cmd.current_dir(&session.cwd);
+        cmd.current_dir(cwd);
         cmd.env_clear();
-        for (k, v) in &session.env {
+        for (k, v) in env {
             if !matches!(k.as_str(), "PWD" | "SHLVL" | "_") {
                 cmd.env(k, v);
             }
         }
         if cfg!(windows)
-            && !session
-                .env
+            && !env
                 .iter()
                 .any(|(k, _)| k.eq_ignore_ascii_case("JAVA_TOOL_OPTIONS"))
         {
@@ -1362,18 +1442,266 @@ fn clean_output(bytes: &[u8]) -> String {
     without_java_note(&plain)
 }
 
+fn resolve_cwd_override(base: &Path, raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("`cwd` cannot be empty".into());
+    }
+    let mapped = {
+        #[cfg(windows)]
+        {
+            brush_core::sys::fs::map_shell_path(Path::new(trimmed))
+                .unwrap_or_else(|| PathBuf::from(trimmed))
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::from(trimmed)
+        }
+    };
+    let resolved = if mapped.is_absolute() {
+        mapped
+    } else {
+        base.join(mapped)
+    };
+    if !resolved.is_dir() {
+        return Err(format!(
+            "`cwd` does not exist or is not a directory: {}",
+            display_path(&resolved)
+        ));
+    }
+    Ok(resolved)
+}
+
+/// Conservative classifier for single-line read-only commands that cannot mutate shell
+/// session state or project files, so parallel MCP calls can run concurrently without
+/// serializing behind `self.session`.
+fn is_parallel_safe_readonly(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty() || trimmed.contains(['\n', '\r']) {
+        return false;
+    }
+    let Some(segments) = split_simple_segments(trimmed) else {
+        return false;
+    };
+    !segments.is_empty() && segments.iter().all(|seg| is_readonly_segment(seg))
+}
+
+fn split_simple_segments(command: &str) -> Option<Vec<Vec<String>>> {
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if q == '"' && c == '\\' {
+                if let Some(next) = chars.next() {
+                    word.push(next);
+                }
+            } else if q == '"' && (c == '`' || (c == '$' && chars.peek() == Some(&'('))) {
+                return None;
+            } else {
+                word.push(c);
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                in_word = true;
+            }
+            '\\' => {
+                let next = chars.next()?;
+                word.push(next);
+                in_word = true;
+            }
+            ' ' | '\t' => {
+                if in_word {
+                    current.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            '|' | '&' | ';' => {
+                if in_word {
+                    current.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+                if c == '|' && chars.peek() == Some(&'|') {
+                    chars.next();
+                } else if c == '&' {
+                    if chars.peek() == Some(&'&') {
+                        chars.next();
+                    } else {
+                        // Background `&` is not a simple read-only pipeline.
+                        return None;
+                    }
+                }
+                if current.is_empty() {
+                    return None;
+                }
+                segments.push(std::mem::take(&mut current));
+            }
+            // Subshells, command substitution, process substitution, grouping, or comments.
+            '(' | ')' | '{' | '}' | '`' | '#' => return None,
+            '$' if chars.peek() == Some(&'(') => return None,
+            // Reject redirections except harmless `2>&1` and `2>/dev/null` handled below.
+            '<' => return None,
+            '>' => {
+                if !in_word || word != "2" {
+                    return None;
+                }
+                word.clear();
+                in_word = false;
+                let rest: String = chars.clone().collect();
+                if rest.starts_with("&1") {
+                    chars.next();
+                    chars.next();
+                } else if rest.starts_with("/dev/null") {
+                    for _ in 0.."/dev/null".len() {
+                        chars.next();
+                    }
+                } else {
+                    return None;
+                }
+            }
+            _ => {
+                word.push(c);
+                in_word = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if in_word {
+        current.push(word);
+    }
+    if !current.is_empty() {
+        segments.push(current);
+    }
+    Some(segments)
+}
+
+fn is_readonly_segment(tokens: &[String]) -> bool {
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    // Reject inline assignments (`FOO=1 cmd`) or path-like executables we don't know.
+    if first.contains('=') || first.contains(['/', '\\']) {
+        return false;
+    }
+    let cmd = first
+        .strip_suffix(".exe")
+        .unwrap_or(first)
+        .to_ascii_lowercase();
+    let args = &tokens[1..];
+    match cmd.as_str() {
+        "rg" | "grep" | "egrep" | "fgrep" | "ls" | "eza" | "dir" | "cat" | "head" | "tail"
+        | "wc" | "stat" | "file" | "which" | "pwd" | "echo" | "printf" | "diff" | "cmp" | "jq"
+        | "sort" | "uniq" | "cut" | "tr" | "basename" | "dirname" | "realpath" | "md5sum"
+        | "sha256sum" | "ps" | "pgrep" | "lsof" | "cygpath" | "uname" | "whoami" | "hostname"
+        | "date" | "env" | "printenv" | "true" | "false" | "test" | "[" | "where" => true,
+        "find" => !args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-delete"
+                    | "-exec"
+                    | "-execdir"
+                    | "-ok"
+                    | "-okdir"
+                    | "-fprint"
+                    | "-fprint0"
+                    | "-fprintf"
+                    | "-fls"
+            )
+        }),
+        "git" => is_readonly_git(args),
+        "cargo" => matches!(
+            args.first().map(String::as_str),
+            Some("metadata" | "tree" | "--version" | "-V")
+        ),
+        _ => false,
+    }
+}
+
+fn is_readonly_git(args: &[String]) -> bool {
+    // Skip global read-only git flags like `-C <dir>` or `--no-pager`.
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-C" | "-c" | "--git-dir" | "--work-tree" => i += 2,
+            "--no-pager" | "-p" | "--paginate" | "--literal-pathspecs" => i += 1,
+            a if a.starts_with("--git-dir=") || a.starts_with("--work-tree=") => i += 1,
+            _ => break,
+        }
+    }
+    let Some(sub) = args.get(i).map(String::as_str) else {
+        return false;
+    };
+    let rest = &args[i + 1..];
+    match sub {
+        "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "ls-tree" | "grep"
+        | "blame" | "describe" | "shortlog" | "rev-list" | "merge-base" | "cat-file"
+        | "--version" => true,
+        "branch" => rest.iter().all(|a| {
+            !matches!(
+                a.as_str(),
+                "-d" | "-D"
+                    | "-m"
+                    | "-M"
+                    | "-c"
+                    | "-C"
+                    | "--delete"
+                    | "--move"
+                    | "--copy"
+                    | "-f"
+                    | "--force"
+                    | "-u"
+                    | "--set-upstream-to"
+                    | "--unset-upstream"
+            ) && a.starts_with('-')
+        }),
+        "remote" => rest
+            .first()
+            .is_none_or(|a| matches!(a.as_str(), "-v" | "--verbose" | "show" | "get-url")),
+        "tag" => rest.is_empty() || rest.iter().any(|a| a == "-l" || a == "--list"),
+        "config" => rest.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "--get" | "--get-all" | "--get-regexp" | "--list" | "-l"
+            )
+        }),
+        _ => false,
+    }
+}
+
 fn shape(bytes: &[u8], file: &Path) -> (String, bool) {
     let text = clean_output(bytes);
     let count = text.chars().count();
     if count <= SHOWN_HEAD + SHOWN_TAIL {
         return (text, false);
     }
-    let head: String = text.chars().take(SHOWN_HEAD).collect();
-    let tail: String = text.chars().skip(count - SHOWN_TAIL).collect();
+    let head_byte = text
+        .char_indices()
+        .nth(SHOWN_HEAD)
+        .map_or(text.len(), |(i, _)| i);
+    let tail_byte = text
+        .char_indices()
+        .nth(count - SHOWN_TAIL)
+        .map_or(text.len(), |(i, _)| i);
+    let head = &text[..head_byte];
+    let middle = &text[head_byte..tail_byte];
+    let tail = &text[tail_byte..];
     let cut = count - SHOWN_HEAD - SHOWN_TAIL;
+    let total_lines = text.lines().count();
+    let cut_lines = middle.lines().count();
     (
         format!(
-            "{head}\n[... {cut} characters left out; the whole output is in {} ...]\n{tail}",
+            "{head}\n[... {cut_lines} lines / {cut} characters left out; full output ({total_lines} lines) is in {} ...]\n{tail}",
             display_path(file)
         ),
         true,
@@ -1572,6 +1900,10 @@ mod tree {
         pub(super) fn remaining(&self) -> u32 {
             self.0.active_processes()
         }
+
+        pub(super) fn remaining_names(&self) -> Vec<String> {
+            self.0.active_process_names()
+        }
     }
 
     #[cfg(not(windows))]
@@ -1599,6 +1931,10 @@ mod tree {
 
         pub(super) const fn remaining(&self) -> u32 {
             0
+        }
+
+        pub(super) const fn remaining_names(&self) -> Vec<String> {
+            Vec::new()
         }
     }
 }
@@ -1632,9 +1968,48 @@ mod tests {
         let (text, cut) = shape(long.as_bytes(), Path::new("C:\\t\\out"));
         assert!(cut);
         assert!(
-            text.contains("5 characters left out; the whole output is in C:/t/out"),
+            text.contains("1 lines / 5 characters left out; full output (1 lines) is in C:/t/out"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn parallel_readonly_classifier_is_conservative() {
+        for safe in [
+            "rg foo src/",
+            "git status -sb",
+            "git -C sub log -n 10 --oneline",
+            "git diff --stat && git branch -a",
+            "find src -name '*.rs' | sort | head -n 20",
+            "ls -la 2>/dev/null | wc -l",
+            "cat Cargo.toml | grep version 2>&1",
+            "cargo metadata --no-deps",
+        ] {
+            assert!(
+                is_parallel_safe_readonly(safe),
+                "should be readonly: {safe}"
+            );
+        }
+        for unsafe_cmd in [
+            "cd sub && ls",
+            "export FOO=1",
+            "FOO=1 rg bar",
+            "echo hi > out.txt",
+            "find . -name '*.tmp' -delete",
+            "find . -exec rm {} +",
+            "git commit -m 'msg'",
+            "git branch -D old",
+            "git checkout main",
+            "cargo test",
+            "rm -rf dist",
+            "echo $(rm -f x)",
+            "ls &\necho hi",
+        ] {
+            assert!(
+                !is_parallel_safe_readonly(unsafe_cmd),
+                "must NOT be readonly: {unsafe_cmd}"
+            );
+        }
     }
 
     #[test]

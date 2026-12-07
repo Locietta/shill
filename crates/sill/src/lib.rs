@@ -72,6 +72,9 @@ pub fn run() {
     if rest_args.len() == 1 && rest_args[0] == mcp::ARG {
         mcp::serve();
     }
+    if rest_args.len() == 1 && rest_args[0] == doctor::ARG {
+        doctor::run();
+    }
 
     brush_shell::entry::run();
 }
@@ -85,6 +88,7 @@ shill {}: native Bash for Windows, for coding agents (https://github.com/Lociett
   bash.exe -c 'COMMAND'    run a command          bash.exe SCRIPT [ARGS]   run a script
   bash.exe --mcp           an MCP server on stdin/stdout (tools: bash, bash_wait, bash_output, bash_kill)
   bash.exe --hook <event>  Antigravity lifecycle hook handler (pre-invocation, stop)
+  bash.exe --doctor        check bundled tools, PATH, toolchains, and agent harness configs
 
 Settings (environment): SHILL_CONSOLE_CP (code page, default 65001), SHILL_MCP_ROOT (where
 MCP commands start), SHILL_EVENTS_DIR (background job spool dir), SHILL_NO_ENV_DEFAULTS=1,
@@ -108,6 +112,7 @@ const LEGACY_NO_EDITOR_ARG: &str = "--sill-no-editor";
 )]
 mod script_hint;
 
+mod doctor;
 mod hooks;
 mod mcp;
 mod util;

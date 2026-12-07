@@ -740,4 +740,71 @@ cygpath -w /c/Windows/System32; cygpath -u 'C:\Program Files\Git'; cygpath -m /c
             r.stderr
         );
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn doctor_flag_runs_cleanly() {
+    let r = common::run(&["--doctor"], None);
+    assert_eq!(r.code, Some(0), "stderr: {}", r.stderr);
+    assert!(r.stdout.starts_with("shill "), "{}", r.stdout);
+    assert!(r.stdout.contains("toolchains:"), "{}", r.stdout);
+    assert!(r.stdout.contains("harnesses:"), "{}", r.stdout);
+}
+
+#[test]
+#[cfg(windows)]
+fn python3_falls_back_to_python_when_missing() {
+    let dir = std::env::temp_dir().join(format!("shill-py3-fallback-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("python.cmd"), "@echo fake-python3-ok\r\n").unwrap();
+    let only_dir = format!(
+        "{};C:\\Windows\\System32",
+        dir.to_string_lossy().replace('/', "\\")
+    );
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_shill"))
+        .args(["--norc", "--noprofile", "-c", "python3"])
+        .env("PATH", &only_dir)
+        .env_remove("SHILL_NO_ENV_DEFAULTS")
+        .env_remove("SILL_NO_ENV_DEFAULTS")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "fake-python3-ok"
+    );
+
+    // SHILL_NO_ENV_DEFAULTS=1 disables the fallback.
+    let disabled = std::process::Command::new(env!("CARGO_BIN_EXE_shill"))
+        .args(["--norc", "--noprofile", "-c", "python3"])
+        .env("PATH", &only_dir)
+        .env("SHILL_NO_ENV_DEFAULTS", "1")
+        .output()
+        .unwrap();
+    assert!(!disabled.status.success());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[cfg(windows)]
+fn tar_accepts_msys_output_archive_path() {
+    let dir = std::env::temp_dir().join(format!("shill-tar-msys-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("hello.txt"), "hi\n").unwrap();
+    let s = dir.to_string_lossy().replace('\\', "/");
+    let msys = format!("/{}{}", s[..1].to_ascii_lowercase(), &s[2..]);
+    let script =
+        format!("tar -cf \"{msys}/out.tar\" -C \"{msys}\" hello.txt && tar -tf \"{msys}/out.tar\"");
+    let r = common::run(&["-c", &script], None);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(r.code, Some(0), "stderr: {}", r.stderr);
+    assert_eq!(r.stdout.trim(), "hello.txt");
 }

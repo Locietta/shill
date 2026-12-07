@@ -115,8 +115,8 @@ fn unsupported_hint(cmd: &str) -> Option<&'static str> {
         "sudo" | "su" | "doas" => {
             "no sudo on Windows; elevation needs a human to run the terminal as Administrator"
         }
-        "chmod" | "chown" | "chgrp" => {
-            "no POSIX permission bits on Windows; executability comes from the extension (.exe, .bat), and scripts run with `bash script.sh`"
+        "chown" | "chgrp" => {
+            "no POSIX ownership bits on Windows; files inherit ACLs from their folder"
         }
         "xdg-open" | "open" => "use `cmd.exe /c start \"\" <file-or-url>`",
         "pbcopy" | "xclip" | "xsel" => "use `clip.exe` (reads stdin)",

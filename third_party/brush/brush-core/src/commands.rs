@@ -484,6 +484,36 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
             _ => self.shell.resolve_external_command(&self.command_name),
         };
 
+        // shill: on Windows, python.org's installer provides `python.exe` without `python3.exe`
+        // (and the Windows Store stand-in is skipped by `sys::fs::resolve_executable`). Fall back
+        // to `python` unless `SHILL_NO_ENV_DEFAULTS`/`SILL_NO_ENV_DEFAULTS` turns defaults off,
+        // avoiding a wasted agent retry turn on `python3 -c ...`.
+        #[cfg(windows)]
+        let path = path.or_else(|| {
+            if !self.command_name.eq_ignore_ascii_case("python3")
+                && !self.command_name.eq_ignore_ascii_case("python3.exe")
+            {
+                return None;
+            }
+            let no_defaults = ["SHILL_NO_ENV_DEFAULTS", "SILL_NO_ENV_DEFAULTS"]
+                .iter()
+                .find_map(|name| {
+                    self.shell
+                        .env_str(name)
+                        .map(|v| v.into_owned())
+                        .or_else(|| std::env::var(name).ok())
+                        .filter(|v| !v.is_empty())
+                })
+                .is_some_and(|v| v != "0");
+            if no_defaults {
+                return None;
+            }
+            match &self.path_dirs {
+                Some(path_dirs) => pathsearch::resolve_command(path_dirs, "python"),
+                None => self.shell.resolve_external_command("python"),
+            }
+        });
+
         // sill: `cmd | less` where no `less` is installed (Windows has none without Git):
         // into a pipe or file a pager only copies, so it runs as the pager it would be
         // there, sill's `cat` (see `execute_external_command`).

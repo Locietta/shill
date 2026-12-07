@@ -34,10 +34,14 @@ mod imp {
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
-        QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+        JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+        TerminateJobObject,
     };
-    use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_SUSPENDED, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
 
     use crate::sys::process::ProcessId;
 
@@ -99,6 +103,66 @@ mod imp {
         /// How many processes in the job are still running.
         pub fn active_processes(&self) -> u32 {
             self.accounting().map_or(0, |info| info.ActiveProcesses)
+        }
+
+        /// shill: executable names of processes currently running in the job (zero wait).
+        pub fn active_process_names(&self) -> Vec<String> {
+            use std::os::windows::ffi::OsStringExt as _;
+
+            #[repr(C)]
+            struct PidList {
+                assigned: u32,
+                in_list: u32,
+                pids: [usize; 64],
+            }
+            // SAFETY: zeroed buffer sized for JobObjectBasicProcessIdList.
+            let mut list: PidList = unsafe { std::mem::zeroed() };
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.handle(),
+                    JobObjectBasicProcessIdList,
+                    (&raw mut list).cast(),
+                    u32::try_from(std::mem::size_of_val(&list)).unwrap_or(0),
+                    std::ptr::null_mut(),
+                )
+            } != 0;
+            if !ok {
+                return Vec::new();
+            }
+            let count = usize::try_from(list.in_list).unwrap_or(0).min(list.pids.len());
+            let mut names = Vec::new();
+            let mut buf = vec![0u16; 1024];
+            for &raw_pid in &list.pids[..count] {
+                let Ok(pid) = u32::try_from(raw_pid) else {
+                    continue;
+                };
+                // SAFETY: handle checked and closed; buffer length passed in.
+                unsafe {
+                    let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                    if !h.is_null() {
+                        let mut len = u32::try_from(buf.len()).unwrap_or(0);
+                        if QueryFullProcessImageNameW(
+                            h,
+                            PROCESS_NAME_WIN32,
+                            buf.as_mut_ptr(),
+                            &raw mut len,
+                        ) != 0
+                        {
+                            let full = std::ffi::OsString::from_wide(&buf[..len as usize]);
+                            if let Some(name) = std::path::Path::new(&full)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                            {
+                                names.push(name);
+                            }
+                        }
+                        CloseHandle(h);
+                    }
+                }
+            }
+            names.sort_by_key(|n| n.to_ascii_lowercase());
+            names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+            names
         }
 
         fn accounting(&self) -> Option<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION> {
@@ -385,6 +449,11 @@ mod tests {
         });
         std::thread::sleep(std::time::Duration::from_millis(500));
         assert_eq!(job.active_processes(), 1, "ping, orphaned, still in the job");
+        let names = job.active_process_names();
+        assert!(
+            names.iter().any(|n| n.eq_ignore_ascii_case("ping.exe")),
+            "expected ping.exe in {names:?}"
+        );
         assert!(job.terminate(1));
         std::thread::sleep(std::time::Duration::from_millis(500));
         assert_eq!(job.active_processes(), 0);

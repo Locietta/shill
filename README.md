@@ -104,12 +104,16 @@ With the installer script:
 The installer unpacks to `%LOCALAPPDATA%\Programs\shill` and links `shill.exe` to `bash.exe`. The options:
 - `-AddToPath` puts shill on your user PATH.
 - `-ClaudeCode` points Claude Code's Bash tool at shill, in `~\.claude\settings.json`. Your other settings are kept, and the old file is saved as `settings.json.bak`.
+- `-Antigravity` registers shill's MCP server (`~\.gemini\config\mcp_config.json`) and background-job hooks (`~\.gemini\config\hooks.json`).
 - `-Mcp codex,gemini,claude` adds shill's MCP server to any of these:
   - Codex CLI (`~\.codex\config.toml`);
   - Gemini CLI (`~\.gemini\settings.json`);
   - Claude Desktop (`%APPDATA%\Claude\claude_desktop_config.json`).
 
   Each is merged with what's there, and the old file is saved as `.bak`. Approvals stay as you've set them in the client.
+- `-Uninstall` removes the install folder and its user PATH entry.
+
+Run `shill --doctor` after installing to check bundled tools, `PATH`, toolchains, and detected harness configs.
 
 The installer changes nothing else. shill itself creates one folder: `\tmp` on the current drive, for `/tmp` (see [Known limits](#known-limits)).
 
@@ -128,14 +132,14 @@ A harness that can only start programs from Windows PowerShell 5.1 should use th
 ### The MCP server
 
 `bash.exe --mcp` gives the model four tools:
-- `bash` runs a command and returns its stdout, stderr and exit code. The working directory, exported variables, functions, aliases and options carry over to the next call (not `set -e`, and not unexported variables), however the command ends, its own `trap ... EXIT` included. Long-running commands automatically move to the background after `wait_ms` (default 2 minutes, max 10) instead of being killed; pass an explicit `timeout_ms` to enforce a hard kill limit. With `run_in_background`, it starts a job immediately (set `is_daemon: true` for servers/watchers that should not block `bash_wait` or stop hooks).
-- `bash_wait` waits for one, several, or all active non-daemon background jobs (`mode`: `"any"` or `"all"`) with event-driven wakeups and MCP `notifications/progress` heartbeats.
+- `bash` runs a command and returns its stdout, stderr and exit code. The working directory, exported variables, functions, aliases and options carry over to the next call (not `set -e`, and not unexported variables), however the command ends, its own `trap ... EXIT` included. Pass `cwd` to run a command in another directory without changing the session's `cwd`. Read-only inspection commands (`rg`, `git status`/`diff`/`log`, `ls`, `cat`, `find`, etc.) and `cwd`-scoped calls run in parallel without blocking each other. Long-running commands automatically move to the background after `wait_ms` (default 2 minutes, max 10) instead of being killed; pass an explicit `timeout_ms` to enforce a hard kill limit. With `run_in_background`, it starts a job immediately (set `is_daemon: true` for servers/watchers that should not block `bash_wait` or stop hooks).
+- `bash_wait` waits for one, several, or all active non-daemon background jobs (`mode`: `"any"` or `"all"`) with event-driven wakeups and MCP `notifications/progress` heartbeats. Pass `wait_ms: 0, include_daemons: true` to list all active jobs including daemons.
 - `bash_output` reads a background job's new output.
 - `bash_kill` stops a background job and everything it started.
 
-Commands run one at a time. Calls a client makes in parallel run in no set order, so a `cd` or `export` in one of them may or may not be in effect for the other; chain commands that depend on each other in one call.
+Session-mutating commands run one at a time; read-only inspection commands and `cwd`-scoped calls can execute concurrently. Chain commands that depend on each other in one call.
 
-Each command runs in a fresh shill process, inside a Job Object it joins before it starts. So a crash or a hang can't take the server down, and a timeout or `bash_kill` ends every program the command started. Programs a command leaves running become a background job: the result says so, `bash_wait`, `bash_output` and `bash_kill` work on them, and they end with the session.
+Each command runs in a fresh shill process, inside a Job Object it joins before it starts. So a crash or a hang can't take the server down, and a timeout or `bash_kill` ends every program the command started. Programs a command leaves running are named in the output and adopted as daemon background jobs (so build/credential helpers don't block `bash_wait` or stop hooks, while still remaining stoppable with `bash_kill` and ending with the session).
 
 The first command runs in the project the client names (its MCP roots), if it offers one. Otherwise it runs where the client started the server, or in your home folder when that's the client's own install folder (as Claude Desktop does). `SHILL_MCP_ROOT` (or legacy `SILL_MCP_ROOT`) sets it explicitly.
 

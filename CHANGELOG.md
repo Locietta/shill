@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.1 (2026-12-07)
+
+### Windows dev UX & MCP server
+- **Parallel read-only & `cwd`-scoped MCP `bash` calls**: added optional `cwd` override on `bash` (runs without mutating session `cwd`) and lock-free concurrent execution for conservative read-only inspection commands (`rg`, `git status`/`diff`/`log`, `ls`, `cat`, `find`, etc.) and `cwd`-scoped calls.
+- **Zero-wait adopted leftover daemon handling**: processes left running after a foreground command exits now display their executable names (via `JobObjectBasicProcessIdList`) and are tracked as `is_daemon: true` so toolchain helpers (`mspdbsrv.exe`, `git-credential-manager`, etc.) never stall `bash_wait` or `--hook stop`.
+- **`include_daemons` on `bash_wait`**: combine with `wait_ms: 0` to inspect all active jobs including daemons.
+- **Line counts in output truncation & spool hygiene**: truncation notices include omitted/total line counts, and hooks prune stale `cursor-*.json` files older than 7 days.
+- **Windows shell friction fixes**: automatic `python3` → `python` fallback when `python3` is absent (opt-out via `SHILL_NO_ENV_DEFAULTS=1`), MSYS `/c/...` output archive path mapping for `tar.exe`, and removal of the stale `chmod` unsupported hint.
+- **Diagnostics & installer**: added `shill --doctor`, fixed `scripts/install-windows.ps1` for `shill-windows-x64.zip`, and added `-Antigravity` and `-Uninstall` installer flags.
+
+### Reliability & gardening
+- Fixed `tokio::sync::Notify` lost-wakeup race in `bash_wait` and `bash_output`.
+- Fixed `SHILL_NO_ENV_DEFAULTS=1` in vendored `brush-core` `script_shell.rs`, empty `SHILL_*` fallback shadowing `SILL_*`, percent-encoded Windows drive letters in `file://` URIs (`file:///c%3A/...`), root/UNC path normalization in hooks, and concurrent `atomic_write_json` temp-file races.
+- Added strict `WaitMode` enum, unknown-argument rejection across all 4 MCP tools, `[workspace.lints]` + CI `cargo fmt --check` / `cargo clippy -- -D warnings` / installer smoke gates, and root `AGENTS.md`.
+
 ## 0.7.0 (2026-12-07)
 
 Forked from `lemonadesaltbagel/sill` v0.6.4 as `Locietta/shill`.

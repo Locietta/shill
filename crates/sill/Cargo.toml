@@ -1,6 +1,6 @@
 [package]
 name = "shill"
-version = "0.7.0"
+version = "0.7.1"
 description = "Agent-first Bash runtime for native Windows (drop-in bash.exe, fork of sill)"
 edition.workspace = true
 rust-version.workspace = true

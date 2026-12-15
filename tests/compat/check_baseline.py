@@ -1,9 +1,10 @@
 """Fails when brush's compat suite on Windows got worse than the committed baseline.
 
-The runner (run_compat.py --json) lists the cases with an unexpected result: failures
-(beyond the cases marked `known_failure`, which fail everywhere) and unexpected
-successes. The baseline (baseline-windows.txt) holds the failures accepted today, one
-`file.yaml: case name` per line, a `HUNG file.yaml` line for a file allowed to hang, and
+The runner (run_golden.py --json) compares shill on Windows directly against recorded GNU
+Bash 5.3 golden expectations (bash-5.3-golden.json) and lists cases with an unexpected
+result: failures (beyond cases marked `known_failure`) and unexpected successes. The
+baseline (baseline-windows.txt) holds accepted failures today, one `file.yaml: case name`
+per line, a `HUNG file.yaml: case name` line for a case allowed to hang, and
 `succeeded >= N`. A failure or hang not in it, or fewer successes, is a regression. A
 baseline failure that now passes is reported, so the baseline can shrink.
 

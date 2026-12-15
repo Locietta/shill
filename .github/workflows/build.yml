@@ -2,8 +2,8 @@ name: build
 
 # Builds shill for Windows and checks it in parallel:
 #   - tools: cached cross-built busybox-w32 + GNU grep/sed/diffutils/make + ripgrep + jq
-#   - lint, windows-build-test, windows-brush-build, linux-compat: parallel with rust-cache
-#   - package-and-conformance + 4-way sharded windows-compat: parallel with no Rust builds
+#   - lint, windows-build-test, windows-brush-tests: parallel on Windows with rust-cache
+#   - package-and-conformance + windows-compat (vs recorded GNU Bash 5.3 golden): parallel, no Rust builds
 # A pushed tag vX.Y.Z reuses an already-green main build for the same commit when available,
 # publishes the GitHub release with its CHANGELOG section, and updates Locietta/sniffer.
 on:
@@ -135,12 +135,12 @@ jobs:
             target/release/bash.exe
             target/release/shill.exe
 
-  windows-brush-build:
-    name: Windows-layer tests & compat harness build
+  windows-brush-tests:
+    name: Windows-layer unit tests
     needs: prepare
     if: needs.prepare.outputs.rehearsal == ''
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -158,25 +158,6 @@ jobs:
           CARGO_PROFILE_RELEASE_LTO: "off"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: cargo test --release -p brush-core -p brush-builtins -p brush-shell --lib -- "sys::" "ulimit_windows" "apply_patch" "text::" "procs::" "mcp_worker"
-      - name: Build brush-compat-tests binary
-        shell: pwsh
-        working-directory: third_party/brush
-        env:
-          CARGO_PROFILE_RELEASE_LTO: "off"
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-        run: |
-          cargo test --release --test brush-compat-tests --no-run
-          if ($LASTEXITCODE) { throw "compat test build failed" }
-          $exe = Get-ChildItem target\release\deps\brush_compat_tests-*.exe |
-            Sort-Object LastWriteTime -Descending | Select-Object -First 1
-          if (-not $exe) { throw "brush_compat_tests executable not found" }
-          New-Item -ItemType Directory -Force "$env:GITHUB_WORKSPACE\brush-compat-bin" | Out-Null
-          Copy-Item $exe.FullName "$env:GITHUB_WORKSPACE\brush-compat-bin\brush_compat_tests.exe"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: brush-compat-bin
-          retention-days: 1
-          path: brush-compat-bin/brush_compat_tests.exe
 
   package-and-conformance:
     name: Package, installer, dist-check & conformance (Windows)
@@ -247,14 +228,10 @@ jobs:
           if-no-files-found: warn
 
   windows-compat:
-    name: brush compat suite on Windows (shard ${{ matrix.shard }}/4)
-    needs: [tools, windows-build-test, windows-brush-build]
+    name: Compat suite on Windows vs GNU Bash 5.3 golden
+    needs: [tools, windows-build-test]
     runs-on: windows-2025
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4]
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -267,63 +244,20 @@ jobs:
         with:
           name: shill-release-bin
           path: target\release
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: brush-compat-bin
-          path: compat-bin
       - name: Assemble packaged dist\shill
         shell: pwsh
         run: pwsh scripts/package-windows.ps1 -Release target\release -Out dist -Busybox "$env:RUNNER_TEMP\tools\busybox.exe" -GnuTools "$env:RUNNER_TEMP\tools\gnu"
-      - name: Run compat shard ${{ matrix.shard }}/4 (Git Bash oracle)
+      - name: Run shill compat suite against GNU Bash 5.3 golden (no Git Bash)
         shell: pwsh
-        working-directory: third_party/brush
-        env:
-          BASH_PATH: C:\Program Files\Git\bin\bash.exe
-          BRUSH_PATH: ${{ github.workspace }}\dist\shill\bash.exe
-          # Note: brush-test-harness calls env_clear(), so dist\shill\tools is active just like
-          # the shipped package; SHILL_NO_TOOLS stays here only for any outer harness probes.
-          SHILL_NO_TOOLS: "1"
-          # The harness keeps a PATH directory only if it has a file named exactly `sh`.
-          BRUSH_TEST_PATH_VAR: C:\Program Files\Git\usr\bin
         run: |
           python -m pip install -q pyyaml
-          python "$env:GITHUB_WORKSPACE\tests\compat\filter_cases.py" brush-shell\tests\cases\compat "$env:RUNNER_TEMP\compat-cases"
-          $env:PATH = "C:\Program Files\Git\usr\bin;$env:PATH"
-          python "$env:GITHUB_WORKSPACE\tests\compat\run_compat.py" --brush-dir . `
-            --exe "$env:GITHUB_WORKSPACE\compat-bin\brush_compat_tests.exe" `
-            --cases "$env:RUNNER_TEMP\compat-cases" --shard "${{ matrix.shard }}/4" --timeout 120 `
-            --summary "$env:GITHUB_WORKSPACE\compat-${{ matrix.shard }}.md" `
-            --log "$env:GITHUB_WORKSPACE\compat-${{ matrix.shard }}.log" `
-            --json "$env:GITHUB_WORKSPACE\compat-${{ matrix.shard }}.json"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: compat-shard-${{ matrix.shard }}
-          retention-days: 1
-          path: |
-            compat-${{ matrix.shard }}.json
-            compat-${{ matrix.shard }}.md
-            compat-${{ matrix.shard }}.log
-          if-no-files-found: warn
-
-  windows-compat-check:
-    name: brush compat baseline check (Windows)
-    needs: [windows-compat]
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: compat-shard-*
-          merge-multiple: true
-          path: compat-shards
-      - name: Merge shards and verify baseline
-        run: |
-          python3 tests/compat/merge_compat.py --summary compat.md --json compat.json compat-shards/compat-*.json
-          head -n 3 compat.md >> "$GITHUB_STEP_SUMMARY"
-          python3 tests/compat/check_baseline.py compat.json tests/compat/baseline-windows.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests\compat\run_golden.py --shell dist\shill\bash.exe `
+            --summary compat.md --log compat.log --json compat.json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-Content compat.md -TotalCount 4 | Add-Content $env:GITHUB_STEP_SUMMARY
+          python tests\compat\check_baseline.py compat.json tests\compat\baseline-windows.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -331,44 +265,20 @@ jobs:
           path: |
             compat.json
             compat.md
-            compat-shards/compat-*.log
+            compat.log
           if-no-files-found: warn
-
-  linux-compat:
-    name: brush compat suite on Linux (bash as the reference)
-    needs: prepare
-    if: needs.prepare.outputs.rehearsal == ''
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: third_party/brush
-          shared-key: linux-compat-fast
-      - name: Compat suite (a failure without a known_failure mark, or a pass with one, fails)
-        working-directory: third_party/brush
-        env:
-          # Test harness doesn't need single-threaded fat LTO; keep codegen parallel.
-          CARGO_PROFILE_RELEASE_LTO: "off"
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-        run: |
-          bash --version | head -1
-          cargo test --release --test brush-compat-tests
 
   release:
     name: Publish the release
-    needs: [prepare, lint, package-and-conformance, windows-compat-check, linux-compat]
+    needs: [prepare, lint, windows-brush-tests, package-and-conformance, windows-compat]
     if: >-
       always() && !cancelled() && startsWith(github.ref, 'refs/tags/v') &&
       needs.prepare.result == 'success' &&
       (needs.prepare.outputs.rehearsal != '' ||
        (needs.lint.result == 'success' &&
+        needs.windows-brush-tests.result == 'success' &&
         needs.package-and-conformance.result == 'success' &&
-        needs.windows-compat-check.result == 'success' &&
-        needs.linux-compat.result == 'success'))
+        needs.windows-compat.result == 'success'))
     runs-on: ubuntu-24.04
     permissions:
       actions: read

@@ -345,6 +345,10 @@ impl DeclareCommand {
             }
         }
 
+        // shill: compute before mutably borrowing env so readonly errors can continue outside POSIX.
+        let posix_readonly =
+            matches!(verb, DeclareVerb::Readonly) && context.shell.options().posix_mode;
+
         // Look up the variable.
         if let Some(var) = context
             .shell
@@ -363,10 +367,32 @@ impl DeclareCommand {
             if let Some(initial_value) = initial_value {
                 // We append for `name+=value`, or if the declaration included
                 // an explicit index.
-                var.assign(initial_value, append || assigned_index.is_some())?;
+                // shill: outside POSIX mode (or non-special `declare`), report readonly
+                // variable errors and continue; in POSIX `readonly`, propagate fatal error.
+                if let Err(e) = var.assign(initial_value, append || assigned_index.is_some()) {
+                    if !posix_readonly && matches!(e.kind(), ErrorKind::ReadonlyVariable) {
+                        writeln!(
+                            context.stderr(),
+                            "{}: {name}: readonly variable",
+                            context.command_name
+                        )?;
+                        return Ok(false);
+                    }
+                    return Err(e);
+                }
             }
 
-            self.apply_attributes_after_update(var, verb)?;
+            if let Err(e) = self.apply_attributes_after_update(var, verb) {
+                if !posix_readonly && matches!(e.kind(), ErrorKind::ReadonlyVariable) {
+                    writeln!(
+                        context.stderr(),
+                        "{}: {name}: readonly variable",
+                        context.command_name
+                    )?;
+                    return Ok(false);
+                }
+                return Err(e);
+            }
         } else {
             let unset_type = if self.make_indexed_array.is_some() {
                 ShellValueUnsetType::IndexedArray

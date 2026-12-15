@@ -35,6 +35,12 @@ pub(crate) struct ULimitCommand {
     /// File size.
     #[arg(short = 'f')]
     f: bool,
+    /// shill: max locked memory.
+    #[arg(short = 'l')]
+    l: bool,
+    /// shill: max memory size.
+    #[arg(short = 'm')]
+    m: bool,
     /// Open files.
     #[arg(short = 'n')]
     n: bool,
@@ -88,12 +94,13 @@ const fn res(
     }
 }
 
-/// Git Bash's values, except where it reports a Cygwin limit Windows doesn't have (open
-/// files, processes, stack): those are unlimited, as on Windows.
-static LIMITS: Mutex<[Resource; 9]> = Mutex::new([
+/// shill: Windows defaults; unlimited where Windows enforces no Unix rlimit.
+static LIMITS: Mutex<[Resource; 11]> = Mutex::new([
     res('c', "core file size", "blocks", Some(0), None),
     res('d', "data seg size", "kbytes", None, None),
     res('f', "file size", "blocks", None, None),
+    res('l', "max locked memory", "kbytes", None, None),
+    res('m', "max memory size", "kbytes", None, None),
     res('n', "open files", "", Some(8192), None),
     Resource {
         opt: 'p',
@@ -128,6 +135,8 @@ impl ULimitCommand {
             (self.c, 'c'),
             (self.d, 'd'),
             (self.f, 'f'),
+            (self.l, 'l'),
+            (self.m, 'm'),
             (self.n, 'n'),
             (self.p, 'p'),
             (self.s, 's'),
@@ -254,8 +263,10 @@ mod tests {
         assert_eq!(run(&["-p"]).1, ["8"]);
         let all = run(&["-a"]).1;
         assert_eq!(all[0], "core file size              (blocks, -c) 0");
-        assert_eq!(all[3], "open files                          (-n) 8192");
-        assert_eq!(all[4], "pipe size                (512 bytes, -p) 8");
+        assert_eq!(all[3], "max locked memory           (kbytes, -l) unlimited");
+        assert_eq!(all[4], "max memory size             (kbytes, -m) unlimited");
+        assert_eq!(all[5], "open files                          (-n) 8192");
+        assert_eq!(all[6], "pipe size                (512 bytes, -p) 8");
 
         // A soft limit within the hard one, then the hard one lowered.
         assert_eq!(run(&["-n", "65536"]).0, 0);
@@ -272,7 +283,10 @@ mod tests {
         assert_eq!(run(&["-p", "16"]).0, 1);
         assert_eq!(run(&["-d", "abc"]).0, 1);
         assert_eq!(run(&["-d", "unlimited"]).0, 0);
-        // Options Git Bash lacks.
-        assert!(ULimitCommand::try_parse_from(["ulimit", "-l"]).is_err());
+        // shill: -l and -m are supported as unlimited memory limits.
+        assert_eq!(run(&["-l"]).1, ["unlimited"]);
+        assert_eq!(run(&["-m"]).1, ["unlimited"]);
+        assert_eq!(run(&["-m", "unlimited"]).0, 0);
+        assert!(ULimitCommand::try_parse_from(["ulimit", "-Z"]).is_err());
     }
 }

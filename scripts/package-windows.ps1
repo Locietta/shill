@@ -26,7 +26,7 @@ $Applets = @(
 $Applets += @(
     'rm', 'cp', 'mv', 'mkdir', 'rmdir', 'ln', 'touch', 'cat', 'head', 'tail', 'wc',
     'sort', 'uniq', 'cut', 'tr', 'tee', 'ls', 'echo', 'printf', 'test', 'true', 'false',
-    'basename', 'dirname', 'env', 'seq', 'sleep', 'date', 'md5sum', 'sha256sum', 'realpath'
+    'basename', 'dirname', 'env', 'printenv', 'seq', 'sleep', 'date', 'md5sum', 'sha256sum', 'realpath'
 )
 
 $dist = Join-Path $Out 'shill'

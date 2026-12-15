@@ -70,6 +70,8 @@ impl<'a> Invocation<'a> {
 #[error("{message}")]
 pub struct UsageError {
     message: String,
+    // shill: distinguish `--help` output (printed to stdout in bash) from usage errors (stderr).
+    is_help: bool,
 }
 
 impl UsageError {
@@ -81,7 +83,21 @@ impl UsageError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            is_help: false,
         }
+    }
+
+    /// shill: Help output requested by `--help` (written to stdout with exit status 2).
+    pub fn help(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            is_help: true,
+        }
+    }
+
+    /// shill: Returns whether this represents `--help` output rather than an error diagnostic.
+    pub const fn is_help(&self) -> bool {
+        self.is_help
     }
 }
 

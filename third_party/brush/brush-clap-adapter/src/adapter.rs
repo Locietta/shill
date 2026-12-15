@@ -8,7 +8,12 @@ use clap::builder::styling;
 /// Converts a clap failure into a usage error, whose message is clap's
 /// rendering of it.
 pub fn to_usage_error(err: &clap::Error) -> UsageError {
-    UsageError::new(err.to_string())
+    // shill: bash prints builtin `--help` to stdout with exit status 2.
+    if err.kind() == clap::error::ErrorKind::DisplayHelp {
+        UsageError::help(err.to_string())
+    } else {
+        UsageError::new(err.to_string())
+    }
 }
 
 /// Parses a builtin's arguments with clap.

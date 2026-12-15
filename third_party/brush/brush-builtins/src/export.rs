@@ -4,7 +4,8 @@ use std::io::Write;
 
 use brush_core::{
     ExecutionExitCode, ExecutionResult, builtins,
-    env::{EnvironmentLookup, EnvironmentScope},
+    env::{self, EnvironmentLookup, EnvironmentScope},
+    error,
     parser::ast,
     variables,
 };
@@ -59,6 +60,59 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for ExportCommand {
 }
 
 impl ExportCommand {
+    fn assign_and_export(
+        &self,
+        context: &mut brush_core::ExecutionContext<'_, impl brush_core::ShellExtensions>,
+        name: &str,
+        value: variables::ShellValueLiteral,
+        append: bool,
+    ) -> Result<ExecutionResult, brush_core::Error> {
+        // `export name+=value` appends to the existing value, exactly like a
+        // bare `name+=value`. update_or_add always replaces, so when the
+        // variable already exists honor the append here. A missing variable
+        // falls through: appending to nothing is a plain assignment.
+        let res = if append
+            && let Some((_, variable)) = context.shell.env_mut().get_mut(name)
+        {
+            variable.assign(value, true).map(|()| {
+                if self.unexport {
+                    variable.unexport();
+                } else {
+                    variable.export();
+                }
+            })
+        } else {
+            context.shell.env_mut().update_or_add(
+                name,
+                value,
+                |var| {
+                    if self.unexport {
+                        var.unexport();
+                    } else {
+                        var.export();
+                    }
+                    Ok(())
+                },
+                EnvironmentLookup::Anywhere,
+                EnvironmentScope::Global,
+            )
+        };
+
+        // shill: outside POSIX mode, report readonly variable errors and keep processing
+        // remaining operands; in POSIX mode, propagate so special-builtin fatality applies.
+        match res {
+            Ok(()) => Ok(ExecutionResult::success()),
+            Err(e)
+                if !context.shell.options().posix_mode
+                    && matches!(e.kind(), error::ErrorKind::ReadonlyVariable) =>
+            {
+                writeln!(context.stderr(), "{}: {name}: readonly variable", context.command_name)?;
+                Ok(ExecutionExitCode::GeneralError.into())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     fn process_decl(
         &self,
         context: &mut brush_core::ExecutionContext<'_, impl brush_core::ShellExtensions>,
@@ -77,24 +131,54 @@ impl ExportCommand {
                             func.export();
                         }
                     } else {
-                        writeln!(context.stderr(), "{s}: not a function")?;
-                        return Ok(ExecutionExitCode::InvalidUsage.into());
+                        // shill: bash attributes missing function to `export` and exits 1.
+                        writeln!(
+                            context.stderr(),
+                            "{}: {s}: not a function",
+                            context.command_name
+                        )?;
+                        return Ok(ExecutionExitCode::GeneralError.into());
                     }
-                }
-                // Try to find the variable already present; if we find it, then mark it
-                // exported.
-                // sill: a nameref exports (or unexports) the variable it refers to.
-                else if let Some((_, variable)) = {
-                    let target = match context.shell.env().resolve_nameref(s)? {
-                        brush_core::env::NamerefTarget::Variable(t) => t,
-                        brush_core::env::NamerefTarget::Element { .. } => s.clone(),
-                    };
-                    context.shell.env_mut().get_mut(target)
-                } {
-                    if self.unexport {
-                        variable.unexport();
-                    } else {
-                        variable.export();
+                } else if let Some((lhs, rhs)) = s.split_once('=') {
+                    // shill: dynamic assignments (`export "$assignment"`, `command export k=v`)
+                    // arrive as strings and must assign without re-expanding `rhs`.
+                    let (name, append) = lhs.strip_suffix('+').map_or((lhs, false), |n| (n, true));
+                    if !env::valid_variable_name(name) {
+                        writeln!(
+                            context.stderr(),
+                            "{}: `{s}': not a valid identifier",
+                            context.command_name
+                        )?;
+                        return Ok(ExecutionExitCode::GeneralError.into());
+                    }
+                    let value = variables::ShellValueLiteral::Scalar(rhs.to_owned());
+                    return self.assign_and_export(context, name, value, append);
+                } else {
+                    // shill: reject non-identifier operands (including dash-prefixed operands
+                    // after the first name, e.g. `export v -x`).
+                    if !env::valid_variable_name(s) {
+                        writeln!(
+                            context.stderr(),
+                            "{}: `{s}': not a valid identifier",
+                            context.command_name
+                        )?;
+                        return Ok(ExecutionExitCode::GeneralError.into());
+                    }
+                    // Try to find the variable already present; if we find it, then mark it
+                    // exported.
+                    // sill: a nameref exports (or unexports) the variable it refers to.
+                    if let Some((_, variable)) = {
+                        let target = match context.shell.env().resolve_nameref(s)? {
+                            brush_core::env::NamerefTarget::Variable(t) => t,
+                            brush_core::env::NamerefTarget::Element { .. } => s.clone(),
+                        };
+                        context.shell.env_mut().get_mut(target)
+                    } {
+                        if self.unexport {
+                            variable.unexport();
+                        } else {
+                            variable.export();
+                        }
                     }
                 }
             }
@@ -102,8 +186,13 @@ impl ExportCommand {
                 let name = match &assignment.name {
                     ast::AssignmentName::VariableName(name) => name,
                     ast::AssignmentName::ArrayElementName(_, _) => {
-                        writeln!(context.stderr(), "not a valid variable name")?;
-                        return Ok(ExecutionExitCode::InvalidUsage.into());
+                        // shill: bash rejects array element targets with exit status 1.
+                        writeln!(
+                            context.stderr(),
+                            "{}: `{assignment}': not a valid identifier",
+                            context.command_name
+                        )?;
+                        return Ok(ExecutionExitCode::GeneralError.into());
                     }
                 };
 
@@ -112,45 +201,34 @@ impl ExportCommand {
                         variables::ShellValueLiteral::Scalar(s.flatten())
                     }
                     ast::AssignmentValue::Array(a) => {
-                        variables::ShellValueLiteral::Array(variables::ArrayLiteral::new(
-                            a.iter()
-                                .map(|(k, v)| (k.as_ref().map(|k| k.flatten()), v.flatten()))
-                                .collect(),
-                        ))
+                        // shill: evaluate arithmetic keys on indexed arrays (`export arr=([2+2]=v)`).
+                        let is_assoc = context
+                            .shell
+                            .env()
+                            .get_resolved(name)
+                            .is_some_and(|(_, v)| v.value().is_associative_array());
+                        let mut elems = Vec::with_capacity(a.len());
+                        for (k, v) in a {
+                            let key = match k {
+                                Some(kw) => {
+                                    let raw = kw.flatten();
+                                    if is_assoc {
+                                        Some(raw)
+                                    } else {
+                                        let parsed = brush_parser::arithmetic::parse(&raw)?;
+                                        let n = context.shell.eval_arithmetic(&parsed)?;
+                                        Some(n.to_string())
+                                    }
+                                }
+                                None => None,
+                            };
+                            elems.push((key, v.flatten()));
+                        }
+                        variables::ShellValueLiteral::Array(variables::ArrayLiteral::new(elems))
                     }
                 };
 
-                // `export name+=value` appends to the existing value, exactly like a
-                // bare `name+=value`. update_or_add always replaces, so when the
-                // variable already exists honor the append here. A missing variable
-                // falls through: appending to nothing is a plain assignment.
-                if assignment.append
-                    && let Some((_, variable)) = context.shell.env_mut().get_mut(name)
-                {
-                    variable.assign(value, true)?;
-                    if self.unexport {
-                        variable.unexport();
-                    } else {
-                        variable.export();
-                    }
-                    return Ok(ExecutionResult::success());
-                }
-
-                // Update the variable with the provided value and then mark it exported.
-                context.shell.env_mut().update_or_add(
-                    name,
-                    value,
-                    |var| {
-                        if self.unexport {
-                            var.unexport();
-                        } else {
-                            var.export();
-                        }
-                        Ok(())
-                    },
-                    EnvironmentLookup::Anywhere,
-                    EnvironmentScope::Global,
-                )?;
+                return self.assign_and_export(context, name, value, assignment.append);
             }
         }
 

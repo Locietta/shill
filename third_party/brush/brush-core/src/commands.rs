@@ -382,6 +382,10 @@ pub struct SimpleCommand<'a, SE: extensions::ShellExtensions> {
     /// If true, shell functions will be checked; if false, they will be ignored.
     pub use_functions: bool,
 
+    /// shill: When true (invoked through `command`), special-builtin errors are not fatal
+    /// in POSIX mode.
+    pub suppress_special_builtin_fatal: bool,
+
     /// Optional list of directories to search for external commands. If left
     /// `None`, the default search logic will be used.
     pub path_dirs: Option<Vec<PathBuf>>,
@@ -419,6 +423,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
             command_name,
             args: args.into_iter().collect(),
             use_functions: true,
+            suppress_special_builtin_fatal: false,
             path_dirs: None,
             process_group_id: None,
             argv0: None,
@@ -581,6 +586,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
                     builtin,
                     self.command_name,
                     self.args,
+                    self.suppress_special_builtin_fatal,
                 )
                 .await)
             }
@@ -598,6 +604,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
         builtin: builtins::Registration<SE>,
         command_name: String,
         args: Vec<CommandArg>,
+        suppress_special_fatal: bool,
     ) -> impl Future<Output = ExecutionSpawnResult> + use<SE> {
         let last_arg = Self::take_last_arg(&args);
         // Builtins may block (e.g., reading input), so keep them from holding up the
@@ -609,7 +616,8 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
             let stderr = params.try_stderr(&shell);
             let cmd_context = ExecutionContext::new(&mut shell, command_name, params);
 
-            let result = execute_builtin_command(&builtin, cmd_context, args).await;
+            let result =
+                execute_builtin_command(&builtin, cmd_context, args, suppress_special_fatal).await;
             let result = shell.end_subshell(result, || stderr);
 
             // Update $_ after command execution.
@@ -628,9 +636,11 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
         let mut shell = self.shell;
         let last_arg = Self::take_last_arg(&self.args);
 
+        let suppress_special_fatal = self.suppress_special_builtin_fatal;
         let cmd_context = ExecutionContext::new(&mut shell, self.command_name, self.params);
 
-        let result = execute_builtin_command(&builtin, cmd_context, self.args).await;
+        let result =
+            execute_builtin_command(&builtin, cmd_context, self.args, suppress_special_fatal).await;
 
         // Update $_ after command execution.
         shell.update_last_arg_variable(last_arg);
@@ -942,12 +952,28 @@ async fn execute_builtin_command<SE: extensions::ShellExtensions>(
     builtin: &builtins::Registration<SE>,
     context: ExecutionContext<'_, SE>,
     args: Vec<CommandArg>,
+    suppress_special_fatal: bool,
 ) -> Result<ExecutionResult, error::Error> {
-    // In POSIX mode, special builtins that return errors are to be treated as fatal.
-    let mark_errors_fatal = builtin.is_special() && context.shell.options().posix_mode;
+    // In POSIX mode, special builtins that return errors are to be treated as fatal
+    // unless invoked through `command`.
+    let mark_errors_fatal =
+        !suppress_special_fatal && builtin.is_special() && context.shell.options().posix_mode;
+    let interactive = context.shell.options().interactive;
+    let suppress_errexit = context.params.suppress_errexit;
 
     match builtin.execute(context, args).await {
-        Ok(result) => Ok(result),
+        Ok(mut result) => {
+            // shill: in a non-interactive POSIX shell, a usage error (status 2) in a
+            // special builtin ends the shell unless its status is tested or wrapped by `command`.
+            if mark_errors_fatal
+                && !interactive
+                && !suppress_errexit
+                && matches!(result.exit_code, ExecutionExitCode::InvalidUsage)
+            {
+                result.next_control_flow = crate::results::ExecutionControlFlow::ExitShell;
+            }
+            Ok(result)
+        }
         Err(e) => {
             // Broken pipe errors should silently return the appropriate exit code
             if let Some(io_err) = e.as_io_error() {

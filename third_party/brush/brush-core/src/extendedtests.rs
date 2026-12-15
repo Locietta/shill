@@ -89,7 +89,8 @@ pub(crate) fn apply_unary_predicate_to_str(
         ast::UnaryPredicate::StringHasZeroLength => Ok(operand.is_empty()),
         ast::UnaryPredicate::FileExists => {
             let path = shell.absolute_path(Path::new(operand));
-            Ok(path.exists())
+            // shill: recognize platform-emulated special devices (e.g. `/dev/null`, `/dev/full`).
+            Ok(path.exists() || crate::sys::fs::special_file_exists(&path))
         }
         ast::UnaryPredicate::FileExistsAndIsBlockSpecialFile => {
             let path = shell.absolute_path(Path::new(operand));

@@ -68,6 +68,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for UnsetCommand {
         }
 
         let unspecified = self.name_interpretation.unspecified();
+        let mut exit_result = ExecutionResult::success();
 
         #[expect(clippy::needless_continue)]
         for name in &self.names {
@@ -77,23 +78,41 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for UnsetCommand {
                 if let Ok(parameter) =
                     brush_parser::word::parse_parameter(name, &context.shell.parser_options())
                 {
-                    let result = match parameter {
+                    // shill: report readonly variable errors and continue to remaining operands.
+                    let unset_res = match parameter {
                         brush_parser::word::Parameter::Positional(_) => continue,
                         brush_parser::word::Parameter::Special(_) => continue,
-                        brush_parser::word::Parameter::Named(name) => {
-                            context.shell.env_mut().unset(name.as_str())?.is_some()
-                        }
-                        brush_parser::word::Parameter::NamedWithIndex { name, index } => {
-                            unset_array_index(context.shell, name.as_str(), index.as_str())?
-                        }
+                        brush_parser::word::Parameter::Named(var_name) => context
+                            .shell
+                            .env_mut()
+                            .unset(var_name.as_str())
+                            .map(|opt| opt.is_some()),
+                        brush_parser::word::Parameter::NamedWithIndex {
+                            name: var_name,
+                            index,
+                        } => unset_array_index(context.shell, var_name.as_str(), index.as_str()),
                         brush_parser::word::Parameter::NamedWithAllIndices {
                             name: _,
                             concatenate: _,
                         } => continue,
                     };
 
-                    if result {
-                        continue;
+                    match unset_res {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(e)
+                            if !context.shell.options().posix_mode
+                                && matches!(e.kind(), brush_core::ErrorKind::ReadonlyVariable) =>
+                        {
+                            writeln!(
+                                context.stderr(),
+                                "{}: {name}: cannot unset: readonly variable",
+                                context.command_name
+                            )?;
+                            exit_result = ExecutionResult::general_error();
+                            continue;
+                        }
+                        Err(e) => return Err(e),
                     }
                 }
             }
@@ -106,7 +125,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for UnsetCommand {
             }
         }
 
-        Ok(ExecutionResult::success())
+        Ok(exit_result)
     }
 }
 

@@ -449,6 +449,8 @@ fn try_run_in_process<SE: ShellExtensions>(
         "cp" => fast_cp_pipe(context, &args),
         #[cfg(windows)]
         "tee" => fast_tee_pipe(context, &args),
+        #[cfg(windows)]
+        "ln" => fast_ln_symlink(context, &args),
         _ => None,
     }
 }
@@ -1105,4 +1107,137 @@ fn fast_tee_pipe<SE: ShellExtensions>(
         }
     }
     Some(exit_code)
+}
+
+/// shill: uutils `ln -s` on Windows passes POSIX `/` separators verbatim into Win32
+/// `CreateSymbolicLinkW` (which NTFS reparse points do not normalize, breaking `cd ./symlink`)
+/// and can misclassify relative directory targets as file symlinks. Handle standard `ln -s`
+/// in-process using backslashes and `symlink_dir` when the resolved target is a directory.
+#[cfg(windows)]
+fn fast_ln_symlink<SE: ShellExtensions>(
+    context: &ExecutionContext<'_, SE>,
+    args: &[&str],
+) -> Option<u8> {
+    let mut symbolic = false;
+    let mut force = false;
+    let mut no_deref = false;
+    let mut no_target_dir = false;
+    let mut end_opts = false;
+    let mut operands: Vec<&str> = Vec::with_capacity(args.len());
+
+    for &a in args {
+        if !end_opts && a == "--" {
+            end_opts = true;
+            continue;
+        }
+        if !end_opts && a.starts_with('-') && a.len() > 1 {
+            if let Some(long) = a.strip_prefix("--") {
+                match long {
+                    "symbolic" => symbolic = true,
+                    "force" => force = true,
+                    "no-dereference" => no_deref = true,
+                    "no-target-directory" => no_target_dir = true,
+                    _ => return None,
+                }
+            } else {
+                for ch in a[1..].chars() {
+                    match ch {
+                        's' => symbolic = true,
+                        'f' => force = true,
+                        'n' => no_deref = true,
+                        'T' => no_target_dir = true,
+                        _ => return None,
+                    }
+                }
+            }
+        } else {
+            operands.push(a);
+        }
+    }
+
+    if !symbolic || operands.is_empty() || operands.len() > 2 {
+        return None;
+    }
+
+    let target_raw = operands[0];
+    let dst_path = if operands.len() == 2 {
+        let link_raw = operands[1];
+        let link_path = resolve_fast_path(context, link_raw)?;
+        let link_is_existing_dir = if no_target_dir {
+            false
+        } else if no_deref {
+            link_path
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_dir())
+        } else {
+            link_path.is_dir()
+        };
+        if link_is_existing_dir {
+            let base = std::path::Path::new(target_raw.trim_end_matches(['/', '\\']))
+                .file_name()?;
+            link_path.join(base)
+        } else {
+            link_path
+        }
+    } else {
+        let base =
+            std::path::Path::new(target_raw.trim_end_matches(['/', '\\'])).file_name()?;
+        context.shell.working_dir().join(base)
+    };
+
+    if dst_path.symlink_metadata().is_ok() {
+        if !force {
+            return None;
+        }
+        let remove_res = if dst_path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() || is_windows_dir_symlink(&dst_path))
+        {
+            std::fs::remove_dir(&dst_path)
+        } else {
+            std::fs::remove_file(&dst_path)
+        };
+        if remove_res.is_err() {
+            return None;
+        }
+    }
+
+    // Map POSIX `/c/...` drive paths if applicable, then convert `/` -> `\` so Windows
+    // kernel reparse-point resolution can traverse the link.
+    let mapped_target = brush_core::sys::fs::map_shell_path(std::path::Path::new(target_raw))
+        .map_or_else(
+            || target_raw.replace('/', "\\"),
+            |p| p.to_string_lossy().replace('/', "\\"),
+        );
+
+    let probe = {
+        let t = std::path::Path::new(&mapped_target);
+        if t.is_absolute() {
+            t.to_path_buf()
+        } else {
+            dst_path
+                .parent()
+                .unwrap_or_else(|| context.shell.working_dir())
+                .join(t)
+        }
+    };
+
+    let created = if probe.is_dir() {
+        std::os::windows::fs::symlink_dir(&mapped_target, &dst_path)
+    } else {
+        std::os::windows::fs::symlink_file(&mapped_target, &dst_path)
+    };
+
+    match created {
+        Ok(()) => Some(0),
+        Err(_) => None,
+    }
+}
+
+#[cfg(windows)]
+fn is_windows_dir_symlink(path: &std::path::Path) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    path.symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink() && (m.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0)
 }

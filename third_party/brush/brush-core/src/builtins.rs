@@ -136,7 +136,12 @@ async fn invoke<SE: extensions::ShellExtensions, B: Builtin<SE>>(
     let builtin = match B::parse(Invocation::new(&name, args)) {
         Ok(builtin) => builtin,
         Err(usage) => {
-            let _ = writeln!(context.stderr(), "{usage}");
+            // shill: `--help` prints to stdout, matching bash (still exits with status 2).
+            if usage.is_help() {
+                let _ = writeln!(context.stdout(), "{usage}");
+            } else {
+                let _ = writeln!(context.stderr(), "{usage}");
+            }
             return Ok(results::ExecutionExitCode::InvalidUsage.into());
         }
     };

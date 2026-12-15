@@ -143,7 +143,7 @@ def run_one(shell_path: str, golden_cases: dict[str, dict], item: tuple[str, Pat
         diffs.append(f"HUNG after {timeout}s")
     else:
         if not case.get("ignore_exit_status"):
-            want_status = case.get("expected_exit_code", case.get("expect_status", gold["status"]))
+            want_status = case.get("expected_exit_code", gold["status"])
             if status != want_status:
                 diffs.append(f"status mismatch: want {want_status} (bash 5.3) vs got {status}")
 

@@ -220,8 +220,15 @@ pub fn open_null_file() -> Result<std::fs::File, error::Error> {
     Ok(f)
 }
 
+/// shill: reports whether `path` is a platform-emulated special device (Unix uses real `/dev/*`).
+pub const fn special_file_exists(_path: &Path) -> bool {
+    false
+}
+
 /// Gives the platform an opportunity to handle a special file path (e.g. `/dev/null`).
-pub const fn try_open_special_file(_path: &Path) -> Option<Result<std::fs::File, std::io::Error>> {
+pub const fn try_open_special_file(
+    _path: &Path,
+) -> Option<Result<crate::openfiles::OpenFile, std::io::Error>> {
     None
 }
 

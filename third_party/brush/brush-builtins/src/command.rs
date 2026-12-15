@@ -123,6 +123,8 @@ impl CommandCommand {
             command_and_args,
         );
         cmd.use_functions = false;
+        // shill: POSIX `command` removes the special-builtin fatal-error property.
+        cmd.suppress_special_builtin_fatal = true;
         cmd.path_dirs = self.path_dirs();
 
         let spawn_result = cmd.execute().await?;

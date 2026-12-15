@@ -80,7 +80,22 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for CdCommand {
                 return error::unimp("cd -e");
             }
 
-            match context.shell.absolute_path(&target_dir).canonicalize() {
+            // shill: in physical mode (`cd -P`), resolve symlinks in the current working
+            // directory before joining relative components like `..` (Win32 canonicalize
+            // collapses `symlink/..` lexically first).
+            let physical_path = if target_dir.is_absolute() {
+                context.shell.absolute_path(&target_dir)
+            } else {
+                context
+                    .shell
+                    .working_dir()
+                    .canonicalize()
+                    .map_or_else(
+                        |_| context.shell.absolute_path(&target_dir),
+                        |cwd| cwd.join(&target_dir),
+                    )
+            };
+            match physical_path.canonicalize() {
                 Ok(dir) => target_dir = dir,
                 Err(e) => {
                     let why = error::io_message(&e);

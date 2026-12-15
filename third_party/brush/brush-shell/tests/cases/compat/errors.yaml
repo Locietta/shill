@@ -285,7 +285,6 @@ cases:
       echo "f: $?"
 
   - name: "A special builtin's misuse in the EXIT trap sets the shell's status in POSIX mode"
-    known_failure: true # TODO(posix): the EXIT trap's misuse leaves the shell's status as it was
     ignore_stderr: true
     stdin: |
       (set -o posix; trap "set -o bogus" EXIT; echo "in subshell")
@@ -459,7 +458,6 @@ cases:
       echo "not reached"
 
   - name: "Builtin diagnostics carry the script location"
-    known_failure: true # TODO(errors): brush prints no "file: line N:" location
     stdin: |
       export 1x=2
 

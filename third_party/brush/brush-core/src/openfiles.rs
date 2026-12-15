@@ -102,6 +102,55 @@ pub fn null() -> Result<OpenFile, error::Error> {
     Ok(file.into())
 }
 
+/// shill: virtual `/dev/full` stream for platforms without a native `/dev/full` device
+/// (reads return NUL bytes; writes always fail with `ENOSPC` / `ERROR_DISK_FULL`).
+#[derive(Clone, Debug, Default)]
+pub struct DevFull;
+
+impl std::io::Read for DevFull {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        buf.fill(0);
+        Ok(buf.len())
+    }
+}
+
+impl std::io::Write for DevFull {
+    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+        #[cfg(windows)] // ast-grep-ignore: platform-cfg-outside-sys
+        {
+            // ERROR_DISK_FULL (112) -> shill_errno formats as "No space left on device".
+            Err(std::io::Error::from_raw_os_error(112))
+        }
+        #[cfg(not(windows))] // ast-grep-ignore: platform-cfg-outside-sys
+        {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "No space left on device",
+            ))
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Stream for DevFull {
+    fn clone_box(&self) -> Box<dyn Stream> {
+        Box::new(Self)
+    }
+
+    #[cfg(unix)] // ast-grep-ignore: platform-cfg-outside-sys
+    fn try_clone_to_owned(&self) -> Result<std::os::fd::OwnedFd, error::Error> {
+        Err(error::ErrorKind::NotSupportedOnThisPlatform("cloning /dev/full stream").into())
+    }
+
+    #[cfg(unix)] // ast-grep-ignore: platform-cfg-outside-sys
+    fn try_borrow_as_fd(&self) -> Result<std::os::fd::BorrowedFd<'_>, error::Error> {
+        Err(error::ErrorKind::NotSupportedOnThisPlatform("borrowing /dev/full stream").into())
+    }
+}
+
 impl Clone for OpenFile {
     fn clone(&self) -> Self {
         match self {

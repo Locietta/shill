@@ -118,12 +118,21 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         self.call_stack.push_function(name, function, args);
         self.env.push_scope(env::EnvironmentScope::Local);
         self.push_or_pop_scope_id(true);
+        // shill: `break`/`continue` inside a function only see loops inside that function.
+        let saved_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
         let leave = Leave::Function {
             frames: self.call_stack.depth(),
             scopes: self.env.scope_depth(),
+            saved_loop_depth,
         };
 
         Ok(ShellGuard::new(self, leave))
+    }
+
+    /// shill: enters a `for`/`while`/`until` loop on the shell, restoring `loop_depth` on drop.
+    pub(crate) const fn enter_loop(&mut self) -> ShellGuard<'_, SE> {
+        self.loop_depth += 1;
+        ShellGuard::new(self, Leave::Loop)
     }
 
     /// Enters a new variable scope on the shell, until the returned guard is dropped.
@@ -203,7 +212,9 @@ enum Leave {
     Function {
         frames: usize,
         scopes: usize,
+        saved_loop_depth: usize,
     },
+    Loop,
     Script {
         frames: usize,
     },
@@ -281,7 +292,12 @@ impl<SE: crate::extensions::ShellExtensions> Drop for ShellGuard<'_, SE> {
         // entered is on top. If it isn't, report that and pop nothing, rather than risk
         // popping something else.
         let left = match self.leave {
-            Leave::Function { frames, scopes } => {
+            Leave::Function {
+                frames,
+                scopes,
+                saved_loop_depth,
+            } => {
+                self.shell.loop_depth = saved_loop_depth;
                 self.shell.push_or_pop_scope_id(false);
                 // Pop the frame and its scope together, or neither.
                 let left = self.frame_on_top(frames, callstack::FrameType::is_function)
@@ -306,6 +322,10 @@ impl<SE: crate::extensions::ShellExtensions> Drop for ShellGuard<'_, SE> {
                 self.pop_frame(frames, callstack::FrameType::is_trap_handler)
             }
             Leave::Scope { scopes, scope } => self.pop_scope(scopes, scope),
+            Leave::Loop => {
+                self.shell.loop_depth = self.shell.loop_depth.saturating_sub(1);
+                true
+            }
             Leave::TrapBlock => {
                 let blocked = self.shell.call_stack.is_trap_delivery_suppressed();
                 self.shell.call_stack.release_trap_delivery_block();

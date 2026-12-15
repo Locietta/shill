@@ -479,9 +479,30 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
         // Otherwise, use our default search logic.
         let path = match &self.path_dirs {
             Some(path_dirs) if !sys::fs::contains_path_separator(&self.command_name) => {
-                pathsearch::resolve_command(path_dirs, self.command_name.as_str())
+                let resolved = pathsearch::resolve_command(path_dirs, self.command_name.as_str());
+                // shill: `command -p` hashes the command it finds when hashing is enabled.
+                if let Some(ref found) = resolved
+                    && self.shell.options().remember_command_locations
+                {
+                    let cache = self.shell.program_location_cache_mut();
+                    cache.set(self.command_name.clone(), found.clone());
+                    cache.record_hit(&self.command_name);
+                }
+                resolved
             }
-            _ => self.shell.resolve_external_command(&self.command_name),
+            _ => {
+                let resolved = self.shell.resolve_external_command(&self.command_name);
+                // shill: track execution hits in the command hash table.
+                if resolved.is_some()
+                    && !sys::fs::contains_path_separator(&self.command_name)
+                    && self.shell.options().remember_command_locations
+                {
+                    self.shell
+                        .program_location_cache_mut()
+                        .record_hit(&self.command_name);
+                }
+                resolved
+            }
         };
 
         // shill: on Windows, python.org's installer provides `python.exe` without `python3.exe`
@@ -868,7 +889,7 @@ pub(crate) fn execute_external_command(
                 sys::terminal::move_self_to_foreground()?;
             }
 
-            Err(spawn_error(context, spawn_err))
+            Err(spawn_error(context, executable_path, spawn_err))
         }
     }
 }
@@ -876,11 +897,16 @@ pub(crate) fn execute_external_command(
 /// Translates an error from starting an external command into a shell error.
 fn spawn_error(
     context: ExecutionContext<'_, impl extensions::ShellExtensions>,
+    executable_path: &Path,
     spawn_err: std::io::Error,
 ) -> error::Error {
     if spawn_err.kind() == std::io::ErrorKind::NotFound {
         if !context.shell.working_dir().exists() {
             error::ErrorKind::WorkingDirMissing(context.shell.working_dir().to_owned()).into()
+        } else if sys::fs::contains_path_separator(&executable_path.to_string_lossy()) {
+            // shill: a hashed or explicit path that does not exist reports the missing path
+            // (`No such file or directory`, exit 127) rather than `command not found`.
+            error::ErrorKind::CommandPathNotFound(sys::fs::display_path(executable_path)).into()
         } else {
             error::ErrorKind::CommandNotFound(context.command_name).into()
         }

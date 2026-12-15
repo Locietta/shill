@@ -2,7 +2,7 @@
 # today; see tests/compat/check_baseline.py. Regenerate from the build's compat.json.
 # Mostly Git Bash's own differences (its /usr/bin paths, MSYS behavior) and what Windows
 # lacks (signals, coproc, descriptors above 2 for programs).
-succeeded >= 2455
+succeeded >= 2470
 arguments.yaml: -c mode -- torture
 arguments.yaml: script -- torture
 builtins/bind.yaml: bind -l
@@ -28,6 +28,7 @@ builtins/echo.yaml: echo -e
 builtins/enable.yaml: List all builtins
 builtins/exec.yaml: exec -a
 builtins/hash.yaml: Display not-yet-hashed program
+builtins/hash.yaml: command -p hashes what it finds
 builtins/jobs.yaml: fg resumes a stopped job without a terminal to give it
 builtins/jobs.yaml: fg resumes every process of a stopped job
 builtins/kill.yaml: A stopped job that survives SIGTERM runs on

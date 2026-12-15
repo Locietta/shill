@@ -169,6 +169,11 @@ pub struct Shell<SE: extensions::ShellExtensions = extensions::DefaultShellExten
 
     /// History of commands executed in the shell.
     history: Option<crate::history::History>,
+
+    /// shill: current loop nesting depth within the active function (or top-level script).
+    /// Inherited by subshells/command substitutions; reset to 0 on entering a function.
+    #[cfg_attr(feature = "serde", serde(default))]
+    loop_depth: usize,
 }
 
 impl<SE: extensions::ShellExtensions> Shell<SE> {
@@ -253,6 +258,7 @@ impl<SE: extensions::ShellExtensions> Clone for Shell<SE> {
             depth: self.depth + 1,
             shell_id: next_scope_id(),
             scope_ids: Vec::new(),
+            loop_depth: self.loop_depth,
         }
     }
 }
@@ -265,7 +271,19 @@ impl<SE: extensions::ShellExtensions> Shell<SE> {
     pub fn clone_top_level(&self) -> Self {
         let mut cloned = self.clone();
         cloned.depth = 0;
+        cloned.loop_depth = 0;
         cloned
+    }
+
+    /// shill: returns the current enclosing loop nesting depth in the active function/script.
+    pub const fn loop_depth(&self) -> usize {
+        self.loop_depth
+    }
+
+    /// shill: resets loop nesting depth (used for explicit `( ... )` subshells where bash
+    /// treats `break`/`continue` as outside any enclosing loop).
+    pub(crate) const fn reset_loop_depth(&mut self) {
+        self.loop_depth = 0;
     }
 }
 

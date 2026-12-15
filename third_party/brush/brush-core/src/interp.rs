@@ -736,6 +736,9 @@ impl Execute for ast::CompoundCommand {
                 // Clone off a new subshell, and run the body of the subshell there.
                 // TODO(source-info): Do we need to reset the line number?
                 let mut subshell = shell.clone();
+                // shill: explicit `( ... )` subshells start outside enclosing loops,
+                // unlike command/process substitutions which inherit `loop_depth`.
+                subshell.reset_loop_depth();
 
                 // Handle errors within the subshell context to prevent fatal errors
                 // from propagating to the parent shell.
@@ -868,6 +871,8 @@ impl Execute for ast::ForClauseCommand {
             shell.current_shell_args().to_vec()
         };
 
+        let mut shell = shell.enter_loop();
+
         for value in expanded_values {
             if shell.options().print_commands_and_arguments {
                 if let Some(unexpanded_values) = &self.values {
@@ -898,7 +903,7 @@ impl Execute for ast::ForClauseCommand {
                 if let Some((_, var)) = shell.env_mut().get_mut(&self.variable_name)
                     && let Err(e) = var.assign(ShellValueLiteral::Scalar(value), false)
                 {
-                    let _ = shell.display_error(&mut params.stderr(shell), &e);
+                    let _ = shell.display_error(&mut params.stderr(&*shell), &e);
                 }
             } else {
                 shell.env_mut().update_or_add(
@@ -910,7 +915,7 @@ impl Execute for ast::ForClauseCommand {
                 )?;
             }
 
-            result = self.body.list.execute(shell, params).await?;
+            result = self.body.list.execute(&mut shell, params).await?;
             if result.is_return_or_exit() {
                 break;
             }
@@ -1069,8 +1074,10 @@ impl Execute for (WhileOrUntil, &ast::WhileOrUntilClauseCommand) {
         let mut condition_params = params.clone();
         condition_params.suppress_errexit = true;
 
+        let mut shell = shell.enter_loop();
+
         loop {
-            let condition_result = test_condition.execute(shell, &condition_params).await?;
+            let condition_result = test_condition.execute(&mut shell, &condition_params).await?;
 
             // Update status for condition
             shell.set_last_exit_status(condition_result.exit_code.into());
@@ -1088,7 +1095,7 @@ impl Execute for (WhileOrUntil, &ast::WhileOrUntilClauseCommand) {
                 break;
             }
 
-            result = body.list.execute(shell, params).await?;
+            result = body.list.execute(&mut shell, params).await?;
             if result.is_return_or_exit() {
                 break;
             }
@@ -1139,15 +1146,17 @@ impl Execute for ast::ArithmeticForClauseCommand {
             initializer.eval(shell, params, true).await?;
         }
 
+        let mut shell = shell.enter_loop();
+
         loop {
             if let Some(condition) = &self.condition {
                 // An empty condition (e.g., `for (( ; ; ))`) means "always true".
-                if !condition.value.is_empty() && condition.eval(shell, params, true).await? == 0 {
+                if !condition.value.is_empty() && condition.eval(&mut shell, params, true).await? == 0 {
                     break;
                 }
             }
 
-            result = self.body.list.execute(shell, params).await?;
+            result = self.body.list.execute(&mut shell, params).await?;
             if result.is_return_or_exit() {
                 break;
             }
@@ -1161,7 +1170,7 @@ impl Execute for ast::ArithmeticForClauseCommand {
             }
 
             if let Some(updater) = &self.updater {
-                updater.eval(shell, params, true).await?;
+                updater.eval(&mut shell, params, true).await?;
             }
         }
 

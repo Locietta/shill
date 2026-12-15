@@ -70,6 +70,10 @@ pub enum ErrorKind {
     #[error("command not found: {0}")]
     CommandNotFound(String),
 
+    /// shill: a hashed or path-qualified executable does not exist on disk.
+    #[error("{0}: No such file or directory")]
+    CommandPathNotFound(String),
+
     /// Not a builtin.
     #[error("not a shell builtin: {0}")]
     BuiltinNotFound(String),
@@ -376,6 +380,7 @@ impl From<&ErrorKind> for results::ExecutionExitCode {
     fn from(value: &ErrorKind) -> Self {
         match value {
             ErrorKind::CommandNotFound(..) => Self::NotFound,
+            ErrorKind::CommandPathNotFound(..) => Self::NotFound,
             ErrorKind::Unimplemented(..) => Self::Unimplemented,
             ErrorKind::ParseError(..) => Self::InvalidUsage,
             ErrorKind::FunctionParseError(..) => Self::InvalidUsage,

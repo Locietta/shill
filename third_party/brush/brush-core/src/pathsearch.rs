@@ -12,6 +12,37 @@ use crate::sys::fs::PathExt;
 pub struct ExecutablePathSearch<PI, N> {
     paths: VecDeque<PI>,
     filename: N,
+    // shill: optional virtual shell working directory for probing relative PATH entries
+    // without losing their relative display/argv0 form.
+    working_dir: Option<PathBuf>,
+}
+
+fn resolve_in_working_dir(rel_or_abs: PathBuf, working_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(wd) = working_dir
+        && rel_or_abs.is_relative()
+    {
+        let probe = wd.join(&rel_or_abs);
+        let probe_len = probe.as_os_str().len();
+        let resolved = sys::fs::resolve_executable(probe)?;
+        if resolved.is_dir() {
+            return None;
+        }
+        // Preserve the original relative form (plus any PATHEXT suffix appended by
+        // `resolve_executable` on Windows).
+        let resolved_os = resolved.as_os_str().as_encoded_bytes();
+        let mut out = rel_or_abs.into_os_string();
+        if resolved_os.len() > probe_len {
+            // SAFETY: `probe_len` is the byte length of `probe` which is a valid prefix
+            // of `resolved` when `resolve_executable` appended an ASCII PATHEXT suffix.
+            let suffix = &resolved_os[probe_len..];
+            if let Ok(s) = std::str::from_utf8(suffix) {
+                out.push(s);
+            }
+        }
+        return Some(PathBuf::from(out));
+    }
+    let resolved = sys::fs::resolve_executable(rel_or_abs)?;
+    (!resolved.is_dir()).then_some(resolved)
 }
 
 impl<PI, N> Iterator for ExecutablePathSearch<PI, N>
@@ -23,7 +54,14 @@ where
 
     fn next(&mut self) -> Option<Self::Item> {
         while let Some(path) = self.paths.pop_front() {
-            let path = PathBuf::from(path.as_ref()).join(self.filename.as_ref());
+            // shill: POSIX treats an empty PATH entry as `.` (working directory).
+            let dir = path.as_ref();
+            let dir = if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir
+            };
+            let path = dir.join(self.filename.as_ref());
 
             // Ask the platform to resolve the path to an actual executable file, which on
             // Windows may involve appending a PATHEXT extension. The helper takes ownership
@@ -34,9 +72,7 @@ where
             // the *resolved* path rather than the input: on Windows, resolution appends a
             // PATHEXT extension, so a `prog` directory must not stop `prog.exe` in the
             // same PATH entry from being found.
-            if let Some(resolved) = sys::fs::resolve_executable(path)
-                && !resolved.is_dir()
-            {
+            if let Some(resolved) = resolve_in_working_dir(path, self.working_dir.as_deref()) {
                 return Some(resolved);
             }
         }
@@ -115,6 +151,26 @@ where
     ExecutablePathSearch {
         paths: paths.collect(),
         filename,
+        working_dir: None,
+    }
+}
+
+/// shill: like [`search_for_executable`], probing relative PATH entries against `working_dir`
+/// while preserving their relative form in the returned paths.
+pub(crate) fn search_for_executable_in_dir<P, PI, N>(
+    paths: P,
+    filename: N,
+    working_dir: PathBuf,
+) -> ExecutablePathSearch<PI, N>
+where
+    P: Iterator<Item = PI>,
+    PI: AsRef<Path>,
+    N: AsRef<Path>,
+{
+    ExecutablePathSearch {
+        paths: paths.collect(),
+        filename,
+        working_dir: Some(working_dir),
     }
 }
 
@@ -134,20 +190,62 @@ where
     PI: AsRef<Path>,
     N: AsRef<Path>,
 {
+    resolve_command_impl(paths, filename, None)
+}
+
+/// shill: like [`resolve_command`], probing relative PATH entries against `working_dir`
+/// while preserving their relative form in the returned path.
+pub(crate) fn resolve_command_in_dir<P, PI, N>(
+    paths: P,
+    filename: N,
+    working_dir: &Path,
+) -> Option<PathBuf>
+where
+    P: IntoIterator<Item = PI>,
+    PI: AsRef<Path>,
+    N: AsRef<Path>,
+{
+    resolve_command_impl(paths, filename, Some(working_dir))
+}
+
+fn resolve_command_impl<P, PI, N>(
+    paths: P,
+    filename: N,
+    working_dir: Option<&Path>,
+) -> Option<PathBuf>
+where
+    P: IntoIterator<Item = PI>,
+    PI: AsRef<Path>,
+    N: AsRef<Path>,
+{
     let mut first_non_executable = None;
 
     for dir in paths {
-        let path = dir.as_ref().join(filename.as_ref());
+        // shill: POSIX treats an empty PATH entry as `.` (working directory).
+        let dir = dir.as_ref();
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        let path = dir.join(filename.as_ref());
 
         // Remember the first non-directory entry seen, in case no executable turns up.
-        if first_non_executable.is_none() && path.metadata().is_ok_and(|m| !m.is_dir()) {
-            first_non_executable = Some(path.clone());
+        if first_non_executable.is_none() {
+            let meta_ok = if let Some(wd) = working_dir
+                && path.is_relative()
+            {
+                wd.join(&path).metadata().is_ok_and(|m| !m.is_dir())
+            } else {
+                path.metadata().is_ok_and(|m| !m.is_dir())
+            };
+            if meta_ok {
+                first_non_executable = Some(path.clone());
+            }
         }
 
         // Resolve, then reject directories; see `ExecutablePathSearch::next`.
-        if let Some(resolved) = sys::fs::resolve_executable(path)
-            && !resolved.is_dir()
-        {
+        if let Some(resolved) = resolve_in_working_dir(path, working_dir) {
             return Some(resolved);
         }
     }

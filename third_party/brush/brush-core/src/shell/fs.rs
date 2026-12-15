@@ -95,7 +95,7 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         let path_var = self.env.get_str("PATH", self).unwrap_or_default();
         let paths = crate::sys::fs::split_paths(path_var.as_ref());
 
-        pathsearch::search_for_executable(paths, filename)
+        pathsearch::search_for_executable_in_dir(paths, filename, self.working_dir().to_path_buf())
     }
 
     /// Finds executables in the shell's current default PATH, with filenames matching the
@@ -178,7 +178,7 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     pub fn resolve_command_in_path<S: AsRef<str>>(&self, candidate_name: S) -> Option<PathBuf> {
         let path_var = self.env.get_str("PATH", self).unwrap_or_default();
         let paths = crate::sys::fs::split_paths(path_var.as_ref());
-        pathsearch::resolve_command(paths, candidate_name.as_ref())
+        pathsearch::resolve_command_in_dir(paths, candidate_name.as_ref(), self.working_dir())
     }
 
     /// Like [`Self::resolve_command_in_path`], but consults the shell's hash-based path cache
@@ -211,7 +211,8 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         }
 
         let paths = crate::sys::fs::split_paths(&current_path);
-        let found_path = pathsearch::resolve_command(paths, candidate_name.as_ref())?;
+        let found_path =
+            pathsearch::resolve_command_in_dir(paths, candidate_name.as_ref(), self.working_dir())?;
         self.program_location_cache
             .set(candidate_name, found_path.clone());
 

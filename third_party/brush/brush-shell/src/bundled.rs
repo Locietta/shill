@@ -445,6 +445,10 @@ fn try_run_in_process<SE: ShellExtensions>(
         "tail" => fast_tail(context, &args),
         "basename" => fast_basename(context, &args),
         "dirname" => fast_dirname(context, &args),
+        #[cfg(windows)]
+        "cp" => fast_cp_pipe(context, &args),
+        #[cfg(windows)]
+        "tee" => fast_tee_pipe(context, &args),
         _ => None,
     }
 }
@@ -933,4 +937,165 @@ fn fast_dirname<SE: ShellExtensions>(
         WriteOutcome::Ok | WriteOutcome::BrokenPipe => Some(0),
         WriteOutcome::Err => Some(1),
     }
+}
+
+#[cfg(windows)]
+fn is_windows_named_pipe(raw: &str) -> bool {
+    raw.starts_with(r"\\.\pipe\") || raw.starts_with("//./pipe/")
+}
+
+/// shill: uutils `cp` calls Win32 `CopyFileExW` which fails with EBUSY/EINVAL on Windows
+/// named pipes used by process substitution (`cp <(a) >(b)`, `cp <(a) file`, `cp file >(b)`).
+/// Stream directly when either operand is a named pipe.
+#[cfg(windows)]
+fn fast_cp_pipe<SE: ShellExtensions>(
+    context: &ExecutionContext<'_, SE>,
+    args: &[&str],
+) -> Option<u8> {
+    let [src_raw, dst_raw] = args else {
+        return None;
+    };
+    if src_raw.starts_with('-') || dst_raw.starts_with('-') {
+        return None;
+    }
+    let src_is_pipe = is_windows_named_pipe(src_raw);
+    let dst_is_pipe = is_windows_named_pipe(dst_raw);
+    if !src_is_pipe && !dst_is_pipe {
+        return None;
+    }
+    let src_path = if src_is_pipe {
+        std::path::PathBuf::from(src_raw)
+    } else {
+        resolve_fast_path(context, src_raw)?
+    };
+    let dst_path = if dst_is_pipe {
+        std::path::PathBuf::from(dst_raw)
+    } else {
+        resolve_fast_path(context, dst_raw)?
+    };
+    if !dst_is_pipe && dst_path.is_dir() {
+        return None;
+    }
+    let mut reader = match std::fs::File::open(&src_path) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = writeln!(context.stderr(), "cp: '{src_raw}': {e}");
+            return Some(1);
+        }
+    };
+    let mut writer = if dst_is_pipe {
+        std::fs::OpenOptions::new().write(true).open(&dst_path)
+    } else {
+        std::fs::File::create(&dst_path)
+    };
+    let writer = match writer {
+        Ok(ref mut f) => f,
+        Err(e) => {
+            let _ = writeln!(context.stderr(), "cp: '{dst_raw}': {e}");
+            return Some(1);
+        }
+    };
+    if let Err(e) = std::io::copy(&mut reader, writer).and_then(|_| writer.flush()) {
+        let _ = writeln!(context.stderr(), "cp: '{src_raw}' -> '{dst_raw}': {e}");
+        return Some(1);
+    }
+    Some(0)
+}
+
+/// shill: uutils `tee` opens outputs with `CREATE_ALWAYS`, which Win32 rejects with
+/// `ERROR_INVALID_PARAMETER` on named pipes (`echo hi | tee >(cat)`). Stream in-process
+/// when any output operand is a Windows named pipe.
+#[cfg(windows)]
+fn fast_tee_pipe<SE: ShellExtensions>(
+    context: &ExecutionContext<'_, SE>,
+    args: &[&str],
+) -> Option<u8> {
+    let mut append = false;
+    let mut end_opts = false;
+    let mut targets: Vec<&str> = Vec::with_capacity(args.len());
+    for &a in args {
+        if !end_opts && a == "--" {
+            end_opts = true;
+            continue;
+        }
+        if !end_opts && a.starts_with('-') && a.len() > 1 {
+            if a == "-a" || a == "--append" {
+                append = true;
+            } else {
+                return None;
+            }
+        } else {
+            targets.push(a);
+        }
+    }
+    if !targets.iter().any(|t| is_windows_named_pipe(t)) {
+        return None;
+    }
+    let mut exit_code: u8 = 0;
+    let mut writers: Vec<(&str, std::fs::File)> = Vec::with_capacity(targets.len());
+    for target in targets {
+        let opened = if is_windows_named_pipe(target) {
+            std::fs::OpenOptions::new().write(true).open(target)
+        } else {
+            let Some(path) = resolve_fast_path(context, target) else {
+                return None;
+            };
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(!append)
+                .append(append)
+                .open(path)
+        };
+        match opened {
+            Ok(f) => writers.push((target, f)),
+            Err(e) => {
+                let _ = writeln!(context.stderr(), "tee: {target}: {e}");
+                exit_code = 1;
+            }
+        }
+    }
+    let mut stdin = context.stdin();
+    let mut stdout = context.stdout();
+    let mut stdout_open = true;
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = match stdin.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                let _ = writeln!(context.stderr(), "tee: {e}");
+                return Some(1);
+            }
+        };
+        let chunk = &buf[..n];
+        if stdout_open {
+            match write_chunk(&mut stdout, chunk) {
+                WriteOutcome::Ok => {}
+                WriteOutcome::BrokenPipe => stdout_open = false,
+                WriteOutcome::Err => {
+                    stdout_open = false;
+                    exit_code = 1;
+                }
+            }
+        }
+        let mut i = 0;
+        while i < writers.len() {
+            match write_chunk(&mut writers[i].1, chunk) {
+                WriteOutcome::Ok => i += 1,
+                WriteOutcome::BrokenPipe => {
+                    writers.remove(i);
+                }
+                WriteOutcome::Err => {
+                    let _ = writeln!(context.stderr(), "tee: {}: write error", writers[i].0);
+                    writers.remove(i);
+                    exit_code = 1;
+                }
+            }
+        }
+    }
+    for (_, w) in &mut writers {
+        let _ = w.flush();
+    }
+    Some(exit_code)
 }

@@ -8,7 +8,7 @@ name: "PATH search"
 #
 cases:
   - name: "empty PATH entry is reported as the working directory"
-    known_failure: true # TODO(path): an empty PATH entry should resolve as "."
+    # shill: fixed empty PATH entry -> `.` in pathsearch
     stdin: |
       printf '#!/bin/sh\necho ran\n' > prog
       chmod +x prog
@@ -26,7 +26,7 @@ cases:
       command -v prog; echo "rc=$?"
 
   - name: "empty PATH entry is reported the same wherever it appears"
-    known_failure: true # TODO(path): an empty PATH entry should resolve as "."
+    # shill: fixed empty PATH entry -> `.` in pathsearch
     stdin: |
       printf '#!/bin/sh\necho ran\n' > prog
       chmod +x prog
@@ -47,7 +47,7 @@ cases:
       command -v prog; echo "rc=$?"
 
   - name: "empty PATH entry is hashed as the working directory"
-    known_failure: true # TODO(path): an empty PATH entry should resolve as "."
+    # shill: fixed empty PATH entry -> `.` in pathsearch
     stdin: |
       printf '#!/bin/sh\necho ran\n' > prog
       chmod +x prog
@@ -69,7 +69,7 @@ cases:
       env | grep '^_='
 
   - name: "relative PATH entry is relative to the working directory"
-    known_failure: true # TODO(path): a relative PATH entry is searched relative to the directory brush started in, not the shell's working directory
+    # shill: fixed relative PATH probing against shell working_dir
     test_files:
       - path: "sub/bin/prog"
         executable: true
@@ -88,7 +88,7 @@ cases:
       exec prog
 
   - name: "script run by a relative path sees that path as its $0"
-    known_failure: true # TODO(path): a relative PATH entry is searched relative to the directory brush started in, not the shell's working directory
+    # shill: fixed relative PATH probing against shell working_dir
     test_files:
       - path: "sub/prog"
         executable: true
@@ -107,7 +107,7 @@ cases:
       prog
 
   - name: "empty PATH entry runs the program in the working directory"
-    known_failure: true # TODO(path): an empty PATH entry should resolve as "."
+    # shill: fixed empty PATH entry -> `.` in pathsearch
     test_files:
       - path: "sub/id"
         executable: true

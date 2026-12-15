@@ -828,3 +828,65 @@ fi
         vec!["seq-ok", "wc-ok", "cat-ok", "head-ok", "tail-ok", "path-ok"]
     );
 }
+
+#[test]
+#[cfg(windows)]
+fn unix_compat_ef_empty_path_psub_cp_tee_and_hash_slashes() {
+    let dir = std::env::temp_dir().join(format!("shill-compat-wave1-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = dir.to_string_lossy().replace('\\', "/");
+
+    let script = format!(
+        r#"
+set -e
+cd "{d}"
+echo hi > a.txt
+ln a.txt a_hard.txt
+echo hi > b.txt
+[[ a.txt -ef a_hard.txt ]] && echo ef-same-ok
+! [[ a.txt -ef b.txt ]] && echo ef-diff-ok
+[ a.txt -ef a_hard.txt ] && echo test-ef-ok
+
+printf '#!/bin/sh\necho empty-path-ok\n' > myprog
+PATH=":$PATH"
+command -V myprog | grep -q "{d}/myprog" && echo cmd-V-ok
+myprog
+
+cp <(echo psub-cp-ok) >(cat)
+echo psub-tee-ok | tee >(cat >/dev/null)
+
+mkdir -p hdir
+printf '#!/bin/sh\necho hi\n' > hdir/hprog
+PATH="$PWD/hdir:$PATH"
+hash hprog
+hash -t hprog | grep -q "hdir/hprog" && echo hash-slash-ok
+"#
+    );
+    let r = common::run(&["-c", &script], None);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        r.code,
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        r.stdout,
+        r.stderr
+    );
+    for expected in [
+        "ef-same-ok",
+        "ef-diff-ok",
+        "test-ef-ok",
+        "empty-path-ok",
+        "cmd-V-ok",
+        "psub-cp-ok",
+        "psub-tee-ok",
+        "hash-slash-ok",
+    ] {
+        assert!(
+            r.stdout.lines().any(|l| l.trim() == expected),
+            "missing '{expected}' in stdout:\n{}\nstderr:\n{}",
+            r.stdout,
+            r.stderr
+        );
+    }
+}

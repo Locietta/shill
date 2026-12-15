@@ -235,8 +235,51 @@ impl crate::sys::fs::PathExt for Path {
     }
 
     fn get_device_and_inode(&self) -> Result<(u64, u64), crate::error::Error> {
-        // TODO(windows): implement using file index / volume serial number.
-        Err(error::ErrorKind::NotSupportedOnThisPlatform("get_device_and_inode").into())
+        // shill: implement Windows file identity (`-ef`) using volume serial number +
+        // 64-bit file index via GetFileInformationByHandle (supports files & directories).
+        use std::os::windows::ffi::OsStrExt as _;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+            OPEN_EXISTING,
+        };
+
+        let wide: Vec<u16> = self.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: `wide` is NUL-terminated; handle is checked and closed before returning.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: zeroed BY_HANDLE_FILE_INFORMATION is valid for GetFileInformationByHandle.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe { GetFileInformationByHandle(handle, &raw mut info) };
+        let err = if ok == 0 {
+            Some(std::io::Error::last_os_error())
+        } else {
+            None
+        };
+        // SAFETY: `handle` is valid and uniquely owned here.
+        unsafe { CloseHandle(handle) };
+        if let Some(err) = err {
+            return Err(err.into());
+        }
+        let file_index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        let volume = u64::from(info.dwVolumeSerialNumber);
+        if volume == 0 && file_index == 0 {
+            return Err(std::io::Error::other("no file identity for device/pipe").into());
+        }
+        Ok((volume, file_index))
     }
 }
 
@@ -248,10 +291,18 @@ impl crate::sys::fs::PathExt for Path {
 /// arrive in Windows form (`C:\x;C:\y`) or as a mix (`C:\x;C:\y:/c/z`, after a
 /// script appends to an imported value). All of these are accepted; see
 /// [`split_path_list`].
+/// shill: explicit empty POSIX `:` entries (`:$PATH`, `$PATH:`, `/a::/b`) mean `.`
+/// during command search, while empty `;` chunks from Windows host `PATH` stay dropped.
 pub fn split_paths<T: AsRef<OsStr> + ?Sized>(s: &T) -> std::vec::IntoIter<PathBuf> {
-    split_path_list(&s.as_ref().to_string_lossy())
+    split_path_list_impl(&s.as_ref().to_string_lossy(), true)
         .into_iter()
-        .map(|entry| map_shell_path(Path::new(entry)).unwrap_or_else(|| PathBuf::from(entry)))
+        .map(|entry| {
+            if entry.is_empty() {
+                PathBuf::from(".")
+            } else {
+                map_shell_path(Path::new(entry)).unwrap_or_else(|| PathBuf::from(entry))
+            }
+        })
         .collect::<Vec<_>>()
         .into_iter()
 }
@@ -262,10 +313,18 @@ pub fn split_paths<T: AsRef<OsStr> + ?Sized>(s: &T) -> std::vec::IntoIter<PathBu
 /// (`C:\x`, `C:/x`, `C:`). Empty entries are dropped: in a POSIX list they would
 /// mean the current directory, which Windows `PATH` values never intend.
 pub fn split_path_list(s: &str) -> Vec<&str> {
+    split_path_list_impl(s, false)
+}
+
+fn split_path_list_impl(s: &str, keep_colon_empty: bool) -> Vec<&str> {
     let mut entries = vec![];
     for chunk in s.split(';') {
+        if chunk.is_empty() {
+            continue;
+        }
         let bytes = chunk.as_bytes();
         let mut start = 0;
+        let mut saw_colon_sep = false;
         for (i, b) in bytes.iter().enumerate() {
             if *b != b':' {
                 continue;
@@ -274,13 +333,19 @@ pub fn split_path_list(s: &str) -> Vec<&str> {
                 && bytes[start].is_ascii_alphabetic()
                 && matches!(bytes.get(i + 1), None | Some(b'\\' | b'/' | b';'));
             if !is_drive_colon {
+                saw_colon_sep = true;
                 entries.push(&chunk[start..i]);
                 start = i + 1;
             }
         }
         entries.push(&chunk[start..]);
+        if !keep_colon_empty || !saw_colon_sep {
+            entries.retain(|e| !e.is_empty());
+        }
     }
-    entries.retain(|e| !e.is_empty());
+    if !keep_colon_empty {
+        entries.retain(|e| !e.is_empty());
+    }
     entries
 }
 
@@ -462,7 +527,20 @@ pub(crate) fn get_default_executable_search_paths() -> Vec<PathBuf> {
 
 /// Returns the default paths where standard system utilities are found on Windows.
 pub fn get_default_standard_utils_paths() -> Vec<PathBuf> {
-    default_system_paths()
+    // shill: include shill's own directory (where `sh.exe`/`bash.exe` live) and its bundled
+    // `tools/` directory so `command -p sh` and `command -p grep` work even when PATH is empty.
+    let mut paths = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        paths.push(dir.to_path_buf());
+        let tools = dir.join("tools");
+        if tools.is_dir() {
+            paths.push(tools);
+        }
+    }
+    paths.extend(default_system_paths());
+    paths
 }
 
 fn default_system_paths() -> Vec<PathBuf> {
@@ -640,6 +718,43 @@ mod tests {
     fn split_paths_maps_posix_drive_entries() {
         let got: Vec<PathBuf> = split_paths("/c/Windows:D:\\x").collect();
         assert_eq!(got, vec![PathBuf::from("C:/Windows"), PathBuf::from(r"D:\x")]);
+        // shill: explicit empty POSIX `:` entries map to `.` while Windows `;` empties stay dropped.
+        let with_empty: Vec<PathBuf> = split_paths(":/c/Windows::/d/bin:").collect();
+        assert_eq!(
+            with_empty,
+            vec![
+                PathBuf::from("."),
+                PathBuf::from("C:/Windows"),
+                PathBuf::from("."),
+                PathBuf::from("D:/bin"),
+                PathBuf::from("."),
+            ]
+        );
+        let win_trailing: Vec<PathBuf> = split_paths(r"C:\a;;D:\b;").collect();
+        assert_eq!(win_trailing, vec![PathBuf::from(r"C:\a"), PathBuf::from(r"D:\b")]);
+    }
+
+    #[test]
+    fn get_device_and_inode_matches_same_file_and_hardlink() {
+        use crate::sys::fs::PathExt as _;
+        let dir = std::env::temp_dir().join(format!("shill-ef-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        let h = dir.join("h.txt");
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+        std::fs::hard_link(&a, &h).unwrap();
+
+        let id_a = a.get_device_and_inode().unwrap();
+        let id_h = h.get_device_and_inode().unwrap();
+        let id_b = b.get_device_and_inode().unwrap();
+        assert_eq!(id_a, id_h);
+        assert_ne!(id_a, id_b);
+        assert!(dir.get_device_and_inode().is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

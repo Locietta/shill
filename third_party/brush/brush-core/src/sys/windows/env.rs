@@ -18,7 +18,16 @@ use std::collections::BTreeMap;
 /// canonical name (e.g. both `Path` and `PATH` are set to different values),
 /// the conflict is logged and the last-seen value wins.
 pub(crate) fn get_host_env_vars() -> impl Iterator<Item = (String, String)> {
-    collect_host_env_vars(std::env::vars())
+    // shill: if the process started with a stripped environment (no HOME, USERPROFILE, or
+    // HOMEDRIVE+HOMEPATH), fall back to the OS user profile dir so `$HOME` and `~` stay
+    // consistent (matching Git Bash under `env -i`).
+    let mut vars: BTreeMap<String, String> = collect_host_env_vars(std::env::vars()).collect();
+    if !vars.contains_key("HOME")
+        && let Some(home) = crate::sys::windows::users::get_current_user_home_dir()
+    {
+        vars.insert("HOME".to_string(), crate::sys::fs::display_path(&home));
+    }
+    vars.into_iter()
 }
 
 /// Collects and normalizes a set of environment variables. Exposed as a

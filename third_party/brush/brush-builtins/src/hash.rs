@@ -54,10 +54,11 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for HashCommand {
             for name in &self.names {
                 if let Some(path) = context.shell.program_location_cache().get(name) {
                     if self.display_as_usable_input {
+                        // shill: display POSIX-style `/` separators on Windows.
                         writeln!(
                             context.stdout(),
                             "builtin hash -p {} {name}",
-                            path.to_string_lossy()
+                            brush_core::sys::fs::display_path(&path)
                         )?;
                     } else {
                         let mut prefix = String::new();
@@ -70,7 +71,7 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for HashCommand {
                         writeln!(
                             context.stdout(),
                             "{prefix}{}",
-                            path.to_string_lossy().as_ref()
+                            brush_core::sys::fs::display_path(&path)
                         )?;
                     }
                 } else {

@@ -2,10 +2,9 @@
 # today; see tests/compat/check_baseline.py. Regenerate from the build's compat.json.
 # Mostly Git Bash's own differences (its /usr/bin paths, MSYS behavior) and what Windows
 # lacks (signals, coproc, descriptors above 2 for programs).
-succeeded >= 2433
+succeeded >= 2455
 arguments.yaml: -c mode -- torture
 arguments.yaml: script -- torture
-builtins/alias.yaml: Alias body with tilde expansion
 builtins/bind.yaml: bind -l
 builtins/bind.yaml: bind -q/-P/-p
 builtins/bind.yaml: bind -x/-X/-r/-u
@@ -112,8 +111,6 @@ extended_tests.yaml: File symbolic link tests
 extended_tests.yaml: Files refer to same device and inode tests
 extended_tests.yaml: Regex with leading 
 options/bash_xtracefd.yaml: redirect to file that fails writes
-path_search.yaml: a command found through an empty PATH entry is runnable
-path_search.yaml: command -V absolutizes a command found through an empty PATH entry
 path_search.yaml: empty PATH entry is passed to the command as the working directory
 patterns/filename_expansion.yaml: Pathname expansion: extglob disabled
 patterns/filename_expansion.yaml: Trailing literal keeps dangling symlinks but drops missing
@@ -131,7 +128,6 @@ prompt.yaml: Many backslashes before non-special
 prompt.yaml: Trailing literal backslash survives
 prompt.yaml: Working dir based prompts
 redirection.yaml: Inheritance of fds from parent
-redirection.yaml: Process substitution: input + output
 simple_commands.yaml: Command found in PATH is not executable
 simple_commands.yaml: Command found in PATH is not executable: search order and hashing
 special_parameters.yaml: $_ - external command exports resolved path via env

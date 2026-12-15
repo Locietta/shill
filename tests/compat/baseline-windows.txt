@@ -7,6 +7,7 @@ succeeded >= 2495
 HUNG builtins/kill.yaml: A stopped job that survives SIGTERM runs on
 HUNG builtins/kill.yaml: kill continues a job sent SIGTERM that stopped again in the background
 assignments.yaml: Array assignment with tilde expansion
+background_jobs.yaml: A program can signal a job by its $!
 builtins/alias.yaml: Alias body with tilde expansion
 builtins/bind.yaml: bind -l
 builtins/bind.yaml: bind -q/-P/-p

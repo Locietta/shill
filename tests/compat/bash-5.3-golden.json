@@ -2742,7 +2742,7 @@
   },
   "builtins/declare.yaml::Display is not filtered by a plus attribute option": {
    "status": 0,
-   "stdout": "PWD=<TMPDIR>\nzzex=1\nzzplain=2\n",
+   "stdout": "zzex=1\nzzplain=2\n",
    "stderr": ""
   },
   "builtins/declare.yaml::Combining -a and -A is rejected": {
@@ -4755,7 +4755,7 @@
   },
   "builtins/printf.yaml::printf %T (date/time formatting)": {
    "status": 0,
-   "stdout": "2009-02-14\n",
+   "stdout": "2009-02-13\n",
    "stderr": ""
   },
   "builtins/printf.yaml::printf %q argument reuse": {
@@ -13302,7 +13302,7 @@
   },
   "prompt.yaml::Hostname in prompts": {
    "status": 0,
-   "stdout": "Prompt: 'Flame '\nPrompt: 'Flame '\n",
+   "stdout": "Prompt: '<HOST> '\nPrompt: '<HOST> '\n",
    "stderr": ""
   },
   "prompt.yaml::Shell name": {

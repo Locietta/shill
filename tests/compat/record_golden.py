@@ -59,6 +59,8 @@ def record_one(bash_path: str, item: tuple[str, Path, dict, dict, str]) -> tuple
             "PS1": "test$ ",
             "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         }
+        if key == "builtins/printf.yaml::printf %T (date/time formatting)":
+            env["TZ"] = "UTC"
         for k, v in (case.get("env") or {}).items():
             env[str(k)] = str(v)
         if case.get("home_dir") is not None:

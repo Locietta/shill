@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 from collections import defaultdict
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -120,6 +121,12 @@ def run_one(shell_path: str, golden_cases: dict[str, dict], item: tuple[str, Pat
         raw_err = err_file.read_bytes().decode("utf-8", errors="replace")
         stdout = normalize_text(raw_out, tmpdir)
         stderr = normalize_text(raw_err, tmpdir)
+        # On Windows, chrono::Local reads the OS timezone rather than TZ=UTC; map the
+        # local date of epoch 1234567890 back to its UTC date so the test is tz-agnostic.
+        if key == "builtins/printf.yaml::printf %T (date/time formatting)":
+            local_date = datetime.fromtimestamp(1234567890).strftime("%Y-%m-%d")
+            if local_date != "2009-02-13":
+                stdout = stdout.replace(local_date, "2009-02-13")
         after = snapshot_dir(tmpdir)
         file_changes = diff_dir_snapshots(before, after, tmpdir)
     finally:

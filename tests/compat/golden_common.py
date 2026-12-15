@@ -6,6 +6,7 @@ import getpass
 import os
 import re
 import shutil
+import socket
 import stat
 import time
 from pathlib import Path
@@ -209,6 +210,21 @@ def normalize_text(text: str, workdir: Path) -> str:
         user = ""
     if user:
         text = re.sub(rf"(\x01\x02){re.escape(user)}( > )", r"\1<USER>\2", text)
+    # Normalize prompt `\h`/`\H` hostname expansion (`Prompt: '<host> '`) across hosts/containers.
+    try:
+        host = socket.gethostname()
+    except Exception:
+        host = ""
+    if host:
+        short_host = host.split(".", 1)[0]
+        for h in sorted({host, short_host}, key=len, reverse=True):
+            if h:
+                text = re.sub(
+                    rf"(Prompt: '){re.escape(h)}( ')",
+                    r"\1<HOST>\2",
+                    text,
+                    flags=re.I if os.name == "nt" else 0,
+                )
     return text
 
 

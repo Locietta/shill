@@ -1,238 +1,222 @@
 # shill
 
-**Agent-first Bash runtime for native Windows** (fork of [sill](https://github.com/lemonadesaltbagel/sill) / [brush](https://github.com/reubeno/brush)). shill is a drop-in `bash.exe` with a native Windows adapter and an enhanced MCP server built for the way coding agents run commands. It needs no Git, MSYS2 or WSL. Point Claude Code, opencode or Codex at it, or add it to Codex CLI, Gemini CLI or Antigravity as an MCP server, and the agent's shell commands behave the way the model expects from Linux, on Windows' own programs and files.
+**Fast, agent-first native Windows Bash & MCP runtime** (fork of [sill](https://github.com/lemonadesaltbagel/sill) / [brush](https://github.com/reubeno/brush)). Drop-in `bash.exe` and warm-worker stdio MCP server (`bash.exe --mcp`) for coding agents on Windows — with zero WSL, MSYS2, or Git for Windows dependency.
 
-## Why
+### Why `shill`?
 
-An agent on Windows loses most of its failed commands at the boundary between the shell and Windows, not in its own reasoning:
+- **PowerShell slows agents down:** models fight PowerShell quoting and cmdlet syntax, and PowerShell itself takes 340–470 ms just to start.
+- **Git Bash / MSYS2 breaks at the Windows boundary:** it rewrites `/api/...` flags into install paths, flashes console windows, garbles non-UTF-8 locales, and orphans child trees on timeout.
+- **Agent-first, not a 1:1 Linux emulator:** `shill` speaks the Bash + GNU dialect models were trained on while preserving intentional native-Windows contracts — `C:/` paths, `HOME` synthesis, `nocaseglob`, built-in coreutils, UTF-8/GBK pipe hygiene, exact `.exe`/`.bat` argv encoding, and kill-on-close Job Objects.
 
-- **Arguments:** `*` and quotes get re-expanded or mangled on their way to `.exe` and `.bat` programs.
-- **Paths:** `/c/...` and `C:\...` forms get mixed up.
-- **Encoding:** non-English text turns to mojibake.
-- **Console windows:** one flashes up per command.
-- **Background servers:** they hold the harness's output pipe until it times out.
-- **Missing tools:** `make`, `rg`, `ps`, `lsof` aren't there.
+> **`shill` vs upstream `sill`:**
+> - **Persistent warm MCP worker pool:** **1.7 ms** median warm dispatch + parallel read-only and `cwd`-scoped calls.
+> - **Zero-polling background jobs & hooks:** auto-backgrounding `wait_ms`, multi-job `bash_wait` (`any`/`all`, 5 s progress heartbeats), `is_daemon` adoption, and Antigravity hooks (`--hook pre-invocation|stop`).
+> - **Windows UX & fixes:** Scoop bucket (`Locietta/sniffer`), `shill --doctor`, `python3` → `python` fallback, `tar` `/c/...` archive mapping, named-pipe `cp`/`tee` process substitution, and `coproc` EOF fix.
+> - **Clean-Windows Bash 5.3.20 gate:** verified directly against recorded GNU Bash 5.3.20 golden fixtures (no Git Bash oracle).
 
-shill takes each of these on directly, with a test for each.
+## Quick Install
 
-## Results
+### Option A — Scoop (recommended)
 
-Measured on Windows with the Git Bash that ships with Git for Windows (and, for agents, PowerShell) as the comparison. Every suite, task and runner below is public in [sill-bash-tests](https://github.com/lemonadesaltbagel/sill-bash-tests), with a workflow to rerun it.
+```powershell
+scoop bucket add sniffer https://github.com/Locietta/sniffer
+scoop install sniffer/shill
+shill --doctor
+```
 
-### Where Windows gets in the way, sill holds up
+Scoop shims `shill` onto `PATH` without shadowing an existing `bash.exe`. Point agent harnesses and MCP configs directly at `~\scoop\apps\shill\current\bash.exe`.
 
-**Conformance suite:** 108 cases of what agents rely on, each with the reason it matters, run through `bash.exe -c` and through the MCP server, with sill installed in a folder whose name has a space. sill passes **108/108** both ways; Git Bash passes 78.
+### Option B — Release ZIP & Harness Installer
 
-| area | cases | sill | Git Bash |
-|---|---|---|---|
-| Encoding (non-English text through pipes, file names, git paths, `$(...)` of legacy output) | 11 | **11** | 5 |
+Download `shill-windows-x64.zip` and `install-windows.ps1` from the [latest release](../../releases/latest) and run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install-windows.ps1 -Zip shill-windows-x64.zip -AddToPath -ClaudeCode -Antigravity -Mcp codex,gemini,claude
+```
+
+Unpacks to `%LOCALAPPDATA%\Programs\shill` (override with `-Destination`) and links `shill.exe` to `bash.exe`:
+
+- `-AddToPath` — adds the install directory to your user `PATH`.
+- `-ClaudeCode` — sets both `CLAUDE_CODE_GIT_BASH_PATH` and `CLAUDE_CODE_USE_POWERSHELL_TOOL="0"` in `~\.claude\settings.json`.
+- `-Antigravity` — registers `shill`'s MCP server (`~\.gemini\config\mcp_config.json`) and background-job hooks (`~\.gemini\config\hooks.json`).
+- `-Mcp codex,gemini,claude` — merges `shill` into Codex CLI, Gemini CLI, and/or Claude Desktop (existing configs are backed up as `.bak`).
+- `-Uninstall` — removes the install folder and user `PATH` entry (keeps harness configs and `.bak` files).
+
+Run `shill --doctor` anytime to verify bundled `tools/`, console code pages, detected `PATH` toolchains, `python3` fallback, `msvc-env` / Visual Studio detection, and harness configs. (`shill` only creates `\tmp` on the current drive on demand; see [Known Limits](#known-limits).)
+
+## Speed & Compatibility
+
+### Local Speed Benchmarks
+
+| Workload | `shill --mcp` (warm) | `shill` CLI | Git Bash 5.3 | PowerShell 7.7 / 5.1 |
+|---|---:|---:|---:|---:|
+| Startup (`echo hi`) | **1.7 ms** | 30.0 ms | 57.9 ms | 473.4 ms / 345.9 ms |
+| `seq 1 100000 \| wc -l` | **5.6 ms** | 33.6 ms | 111.5 ms | 682.6 ms / — |
+| `cat 5MB \| wc -l` | **7.6 ms** | 34.6 ms | 116.3 ms | 1,156.5 ms / — |
+| 8 read-only MCP burst | **315.7 ms** *(parallel)* / 630.6 ms *(seq)* | — | 1,041.4 ms *(seq)* | — |
+
+*Medians on AMD Ryzen 7 7435HS, Windows 11 Build 26320; `shill 0.8.0 (git:f12379a)` vs Git Bash 5.3.20 vs PowerShell 7.7.1 / 5.1. On external-process-dominated commands like `git status --short && ls | wc -l`, runtime is governed by `git.exe` (`239.5 ms` warm MCP / `273.0 ms` CLI vs `195.9 ms` Git Bash, `518.5 ms` PS 5.1, `664.2 ms` PS 7.7.1).*
+
+### Compatibility & Conformance
+
+- **Windows agent conformance:** **108 / 108** passing on every commit in CI through both `bash.exe -c` and `bash.exe --mcp` (vs **78 / 108** in Git Bash; breakdown below).
+- **GNU Bash 5.3.20 golden suite:** **2,524 / 3,016** runnable cases pass natively on Windows (**95.6%** of non-`known_failure` cases, zero Git Bash on `PATH`) against recorded GNU Bash 5.3.20 fixtures. The 119-entry Windows baseline in [tests/compat/baseline-windows.txt](tests/compat/baseline-windows.txt) is audited by category:
+  - **`6` `todo-bug`** — genuine Windows gaps (`exec -a`, partial UTF-8 `read` edge cases, fd > 2 inheritance, `[[ -x/-w ]]` edge cases).
+  - **`39` `windows-contract`** — intentional native-Windows behavior (`C:/` paths, `OSTYPE=msys`, `nocaseglob=on`, `HOME` synthesis, built-in coreutils, honest `ulimit`).
+  - **`10` `windows-unsupported`** — unfaked Linux kernel semantics (`SIGSTOP`/`SIGCONT` stopped jobs, `SIGTERM` trap delivery, `/dev/full`, sticky bit).
+  - **`64` `fixture-artifact`** — Linux-hardcoded upstream fixtures (`/usr`, `/bin/sh`, `mkfifo _sync` in `coproc.yaml`).
+
+## Agent Harnesses & MCP Server
+
+### Harness Setup
+
+| Harness | Installer Flag / Config File | Setting |
+|---|---|---|
+| **Claude Code** | `-ClaudeCode` → `~\.claude\settings.json` | `env.CLAUDE_CODE_GIT_BASH_PATH = "...\bash.exe"`, `env.CLAUDE_CODE_USE_POWERSHELL_TOOL = "0"` |
+| **opencode** | Environment variable | `SHELL = "...\bash.exe"` |
+| **Antigravity** | `-Antigravity` → `~\.gemini\config\mcp_config.json` & `hooks.json` | MCP `bash.exe --mcp` + `shill.exe --hook pre-invocation` & `shill.exe --hook stop [--wait-secs 240]` |
+| **Codex CLI** | `-Mcp codex` → `~\.codex\config.toml` | `[mcp_servers.shill]` (`startup_timeout_sec = 30`, `tool_timeout_sec = 660`) |
+| **Gemini CLI** | `-Mcp gemini` → `~\.gemini\settings.json` | `mcpServers.shill` (`timeout = 660000`) |
+| **Claude Desktop** | `-Mcp claude` → `%APPDATA%\Claude\claude_desktop_config.json` | `mcpServers.shill` |
+| **Any MCP client** | Stdio transport | `command: "...\bash.exe"`, `args: ["--mcp"]` (allow tool calls up to 11 min) |
+
+> **PowerShell 5.1 caveat:** Harnesses launching commands from Windows PowerShell 5.1 should use `--mcp` or a script file (`bash.exe script.sh`), not `& bash.exe -c '...'` with inner double quotes — PowerShell 5.1 strips inner double quotes (`& bash.exe -c 'printf "[%s]\n" "a b"'` prints `[a]n`).
+
+### MCP Tools (`bash.exe --mcp`)
+
+All four tools reject unknown arguments loudly; job IDs (`FlexibleJobId`) accept `3`, `"3"`, or `"%3"`.
+
+| Tool | Parameters (defaults, aliases & bounds) | Behavior |
+|---|---|---|
+| `bash` | `command` *(req)*, `cwd?`, `wait_ms?` *(def `120000` if `timeout_ms` unset; max `600000`)*, `timeout_ms?` *(alias `timeout`; max `600000`)*, `run_in_background?` *(def `false`)*, `is_daemon?` *(def `false`)* | Persists `cwd`, exports, functions, aliases, and options (not `set -e` or unexported vars), even across `trap ... EXIT`. Auto-backgrounds past `wait_ms`; `timeout_ms` hard-kills the tree. `cwd` runs without mutating session `cwd`. |
+| `bash_wait` | `ids?` *(omit = all active non-daemon jobs)*, `mode?` *(`"any"` [def] \| `"all"`)*, `wait_ms?` *(def `120000`, max `600000`; `0` = instant snapshot)*, `include_daemons?` *(def `false`)* | Event-driven wait (zero polling) returning incremental output, exit codes, and hook-spool acknowledgement. Pass `wait_ms: 0, include_daemons: true` to list all active jobs. |
+| `bash_output` | `id` *(req; aliases `job_id`, `bash_id`, `shell_id`)*, `wait_ms?` *(def `0`, max `300000`)* | Reads unread stdout/stderr since the last cursor and reports running/ended status; optionally waits for new output or job exit. |
+| `bash_kill` | `id` *(req; aliases `job_id`, `bash_id`, `shell_id`)* | Terminates the Windows Job Object tree, drains final output, marks the job acked in the hook spool, and deletes temp output files. |
+
+### How the MCP Server Runs Commands
+
+- **Warm worker pool & parallel reads:** runs 1 persistent stateful worker plus a pool of up to 8 isolated warm workers, cloning a pristine shell in memory per call. Read-only commands (`rg`, `git status`/`diff`/`log`, `ls`, `cat`, `find`, …) and `cwd`-scoped calls run in parallel without blocking stateful commands.
+- **Auto-backgrounding & progress heartbeats:** commands running past `wait_ms` promote to background jobs instead of dying; `timeout_ms` enforces a hard Job Object kill. `bash`, `bash_wait`, and `bash_output` emit MCP `notifications/progress` every 5 s.
+- **Strict Job Objects & daemon adoption:** every worker lives inside a kill-on-close Job Object. Leftover child processes (build/credential daemons) are reported by name and adopted as `is_daemon: true` jobs so they never stall `bash_wait` or `--hook stop`, while still ending on `bash_kill` or session exit.
+- **Roots & tool discovery:** starts in the client's MCP `roots` or `SHILL_MCP_ROOT` (falling back to `$HOME` if launched from an app install dir) and advertises detected `PATH` toolchains on startup.
+- **Encoding & output shaping:** decodes non-UTF-8 lines with the system ANSI code page; sets UTF-8 `JAVA_TOOL_OPTIONS` while stripping JVM `Picked up` stderr noise (keeping any user-set value); and shapes >30k-char streams to 8k head + 22k tail with full output saved on disk (with line counts).
+
+## What's Inside
+
+### Execution & Args
+
+- **Per-target argv encoding:** encodes command lines using CRT rules for `.exe` and `cmd.exe` rules for `.bat`/`.cmd` (`*` and `?` pass through as typed).
+- **Long argument lists (>32K):** built-in and bundled GNU tools bypass Windows' 32,767-char limit via an internal args file; external programs fail clearly with `"Argument list too long"`.
+- **Scripts, wrappers & build helpers:** `#!` dispatch (`sh` is `shill`), `cmd /c '... >/dev/null'` → `nul` fix, `exec`, `apply_patch` (preserves CRLF/LF), cached `msvc-env [arch]` (~55 ms vs ~2 s `vcvars64.bat`), and automatic npm/npx/yarn/pnpm `script-shell` injection.
+- **Safe background jobs:** `cmd > log 2>&1 &` never holds the harness output pipe; `kill`, `pkill`, and `killall` end whole process trees without touching the harness or Windows session.
+
+### Paths, Console & Encoding
+
+- **Native paths without mangling:** `$PWD`, `$HOME`, and `$TMPDIR` use `C:/...` (no 8.3 short names), while `/c/...` and `/tmp` work wherever the shell opens files. External `/c/...` arguments rewrite only when the whole argument names an existing path (plus `tar` archive paths) — `/c` switches, `--opt=/c/...`, and non-existent look-alikes stay untouched.
+- **Windowless UTF-8 console:** shells started without a console get an invisible UTF-8 console (zero flashing windows).
+- **Clean diagnostics:** POSIX error wording, upfront CRLF/UTF-8-BOM script hints, and unescaped non-ASCII `git` paths.
+
+### Shell & Bundled Tools
+
+- **In-process coreutils & Windows builtins:** `uutils` coreutils + `find` (`/` paths including `-exec`), plus `ps`, `pgrep`, `pkill`, `killall`, `kill`, `lsof`, `file`, `cygpath`, `nohup`, `setsid`, `chmod`, `which`, and `ulimit`.
+- **Native `tools/` suite:** patched UTF-8 GNU `grep`, `sed`, `diffutils`, and `make`; pinned `rg` (with `--path-separator=/`) and `jq`; and patched `busybox-w32` applets (`awk`, `xargs`, `patch`, `gzip`, `stat`, `printenv`, plus standalone `.exe` coreutils for child spawns).
+- **Modern Bash features:** named-pipe `<(cmd)`/`>(cmd)` (including streaming `cp` and `tee`), unnamed/named `coproc`, `[[ a -ef b ]]`, hardened `ln -s`, `read -t`, `$OSTYPE=msys`, and regular-user `$EUID` even when elevated.
+
+### Agent Defaults
+
+- Sets `PYTHONUTF8=1`, automatic `python3` → `python` fallback (skipping 0-byte Store stubs), and English .NET/MSBuild output.
+- Disables pagers, interactive prompts, telemetry, and update notices — always preserving values you set yourself (inspect with `env`).
+
+## Settings (`SHILL_*`)
+
+Empty values are ignored; boolean flags treat any non-empty value other than `"0"` as true.
+
+| Variable | Default / Type | Effect |
+|---|---|---|
+| `SHILL_NO_ENV_DEFAULTS=1` | Off (flag) | Disables agent env defaults, color-force stripping, `GIT_EDITOR` guard, `core.quotepath=false`, `RIPGREP_CONFIG_PATH`, English Win32 errors, npm/yarn/pnpm `script-shell` injection, and `python3` → `python` fallback. |
+| `SHILL_NO_TOOLS=1` | Off (flag) | Stops `shill` from prepending `<exe_dir>\tools` to `PATH` and setting `SHILL_TOOLS_DIR` (`<exe_dir>` stays on `PATH`). |
+| `SHILL_TOOLS_DIR` | `<exe_dir>\tools` | Auto-exported when `tools\` exists (unless `SHILL_NO_TOOLS=1`); read by `--doctor`, `ripgreprc` setup, and bundled tool path mapping. |
+| `SHILL_MCP_ROOT=<dir>` | Unset (path) | Overrides `--mcp`'s starting working directory (skips MCP `roots` and `$HOME` fallback). |
+| `SHILL_EVENTS_DIR=<dir>` | `%TEMP%/shill-mcp/events` | Overrides the atomic background-job event spool shared by `--mcp` and `--hook`. |
+| `SHILL_CONSOLE_CP=<cp>` | `65001` (UTF-8) | Code page of `shill`'s invisible console (e.g. `936` for legacy GBK `.bat` files). Never alters an interactive terminal. |
+| `SHILL_CONSOLE_FALLBACK=1` | Off (flag) | Forces the helper-process windowless console path instead of Win11 24H2 `AllocConsoleWithOptions`. |
+| `SHILL_TRACE=<file>` | Unset (path) | Appends `{ "pid", "cwd", "argv" }` JSON lines for every `shill` invocation. |
+| `LC_ALL`, `LC_MESSAGES`, `LANG` | Standard locale | Any non-empty locale other than `C`, `POSIX`, `C.*`, or `en*` preserves that language for `shill`'s own Win32 errors. |
+
+## Known Limits
+
+- **`/tmp` maps to `\tmp` on the current drive** (created if missing, matching how Windows tools read `/tmp/x`): it is per-drive (`D:\tmp` ≠ `C:\tmp`) and inherits drive-root ACLs. Use `$TMPDIR` for private files.
+- **No POSIX signals or stopped jobs (`fg` after Ctrl+Z):** `EXIT`, `ERR`, `DEBUG`, and `RETURN` traps run (including subshells and functions); `INT` and `TERM` traps are accepted syntactically; `kill` terminates process trees.
+- **Unsupported / narrow gaps:** `/dev/full`, `exec -a`, passing file descriptors > 2 to external native programs, and asynchronous `COPROC` variable auto-unset on reap.
+- **Leftover processes:** under bare `bash.exe -c`, processes left running after a command finishes keep running (killed commands take their whole tree with them). Under `--mcp`, leftovers become `is_daemon: true` jobs and end with the session.
+- **Java under bare `bash.exe -c`:** JDK 18+ writes piped output in the ANSI code page; `shill` does not set `JAVA_TOOL_OPTIONS` in CLI mode so scripts parsing `java -version 2>&1` don't break on JVM stderr notes. Set `JAVA_TOOL_OPTIONS=-Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8` yourself, or use `--mcp` which handles it automatically.
+- **Elevation & Linux admin tools:** elevated `shill` cannot see non-elevated mapped network drives (standard Windows behavior); `sudo`, `apt`, and `systemctl` fail with Windows hints (`winget`, etc.).
+
+## Build from Source & Repository Layout
+
+Requires Windows with Rust (`rust-toolchain.toml`) and Visual Studio C++ build tools:
+
+```powershell
+cargo build --release -p shill
+```
+
+This builds `target\release\bash.exe` and `target\release\shill.exe`. Bundled tools are cross-built on Linux (`scripts/build-busybox.sh`, `scripts/build-gnu-tools.sh`, `scripts/fetch-tools.sh`); `scripts/package-windows.ps1` assembles the ZIP, `scripts/dist-check.sh` verifies it on a clean Windows `PATH`, and `.github/workflows/build.yml` runs the conformance + GNU Bash 5.3.20 golden gates and auto-updates `Locietta/sniffer` on `v*` releases.
+
+| Path | What |
+|---|---|
+| `crates/shill` | `shill` binary (`bash.exe`/`shill.exe`), console & env setup, MCP server (`src/mcp.rs`), hooks (`src/hooks.rs`), diagnostics (`src/doctor.rs`), shared helpers (`src/util.rs`), and integration tests |
+| `crates/shill-winargs` | argv → Windows command-line encoder verified against `spec/argv-test-vectors.json` |
+| `crates/shill-errno` | POSIX wording for Windows error codes |
+| `third_party/brush` | Vendored Bash interpreter (shill/sill changes marked `// shill:` / `// sill:`) |
+| `third_party/findutils`, `uucore`, `uu_ls` | Vendored `uutils` crates with Windows adjustments |
+| `third_party/gnu-tools`, `busybox-w32` | UTF-8 manifests, long-args-file shim, and patches for bundled tools |
+| `scripts/` | Cross-build, packaging, installer, dist-check, and Scoop updater scripts |
+| `tests/` | 108-case CLI+MCP `conformance/` suite, GNU Bash 5.3.20 `compat/` golden runner + `baseline-windows.txt`, and `echoargs/` |
+
+See [CHANGELOG.md](CHANGELOG.md) for release notes.
+
+<details>
+<summary><strong>Detailed Conformance & Upstream <code>sill</code> Benchmark Archive</strong></summary>
+
+The 108-case conformance suite runs on every commit in `shill` CI; the agent-harness runs below are upstream `sill` v0.6 benchmarks from [sill-bash-tests](https://github.com/lemonadesaltbagel/sill-bash-tests).
+
+#### 1. Windows Agent Conformance (108 cases — verified in `shill` CI, CLI + MCP)
+
+| Area | Cases | `shill` / `sill` | Git Bash |
+|---|---:|---:|---:|
+| Encoding (non-English pipes, filenames, git paths, legacy `$(...)`) | 11 | **11** | 5 |
 | Arguments to native programs (`*`, quotes, `/` switches, `.bat`) | 13 | **13** | 10 |
-| Tools agents use (`rg`, `ps`, `pgrep`, `make`, `jq`, `uname`, `stat`, ...) | 17 | **17** | 14 |
+| Tools agents use (`rg`, `ps`, `pgrep`, `make`, `jq`, `uname`, `stat`, …) | 17 | **17** | 14 |
 | Processes (background jobs, `kill`, `pkill`, `disown`) | 12 | **12** | 10 |
 | Line endings and bytes | 5 | **5** | 3 |
 | Size limits (long scripts, thousands of arguments) | 4 | **4** | 3 |
-| Running scripts (`#!`, `cmd /c NAME.bat`, CRLF files, traps in subshells and functions) | 10 | **10** | 7 |
-| Programs that prompt (`git commit` with no message, `vi`, pagers) | 4 | **4** | 1 |
-| Look-alikes (inputs sill's rules must leave alone) | 12 | **12** | 7 |
-| Paths, files, errors (install hints, syntax errors in bash's words) | 20 | **20** | 18 |
+| Running scripts (`#!`, `cmd /c NAME.bat`, CRLF files, subshell/fn traps) | 10 | **10** | 7 |
+| Programs that prompt (`git commit` without `-m`, `vi`, pagers) | 4 | **4** | 1 |
+| Look-alikes (inputs rewriting rules must leave alone) | 12 | **12** | 7 |
+| Paths, files, errors (install hints, Bash syntax errors) | 20 | **20** | 18 |
+| **Total** | **108** | **108** | **78** |
 
-In a Chinese-locale Windows container (code page 936, no Git on the machine), sill passes **106/106** of the cases that apply there, also with a windowless console; Git Bash passes 72.
+In a Chinese-locale Windows container (cp936, no Git installed, windowless console), upstream `sill` passed **106 / 106** applicable cases vs **72 / 106** in Git Bash.
 
-**Real agents, fewer failed commands:** 18 tasks with automatic checks (a Makefile project, an npm dev server started and stopped, Unicode paths, a `.bat` with `%` arguments, 4,000 files, an MSVC build), DeepSeek's low-cost model, two runs per task on the Chinese-locale laptop:
+#### 2. Real Agent Harnesses — 18 Tasks (Upstream `sill` v0.6 vs Git Bash vs PowerShell)
 
-| harness | sill | Git Bash | PowerShell |
+*Makefile project, npm dev server start/stop, Unicode paths, `.bat` with `%` args, 4,000 files, MSVC build; DeepSeek low-cost model, 2 runs/task on zh-CN laptop.*
+
+| Harness | Upstream `sill` v0.6 | Git Bash | PowerShell |
 |---|---|---|---|
-| Claude Code | 34/36 passed, **1** failed call of 120, **493 s** | 35/36, 8 of 154, 637 s | 35/36, 9 of 141, 777 s |
-| opencode | **35/36**, **3** of 104, **403 s** | 35/36, 18 of 149, 622 s | 29/36, 15 of 132, 904 s |
-| Codex CLI | **36/36**, **6** of 136, **634 s** | 36/36, 22 of 172, 846 s | 35/36, 44 of 208, 1094 s |
+| Claude Code | 34/36 passed, **1**/120 failed calls, **493 s** | 35/36, 8/154, 637 s | 35/36, 9/141, 777 s |
+| opencode | **35/36**, **3**/104 failed calls, **403 s** | 35/36, 18/149, 622 s | 29/36, 15/132, 904 s |
+| Codex CLI | **36/36**, **6**/136 failed calls, **634 s** | 36/36, 22/172, 846 s | 35/36, 44/208, 1094 s |
 
-**For harnesses whose shell is PowerShell**, sill's MCP server, added as it comes, on the same tasks:
+#### 3. PowerShell Harnesses + MCP Server (Upstream `sill` v0.6 MCP Baseline)
 
-| harness | with sill's MCP server | PowerShell only |
+*Same 18 tasks; `shill` v0.8 adds persistent warm workers, parallel read-only/`cwd` calls, and auto-backgrounding on top of this baseline.*
+
+| Harness | With `sill` v0.6 MCP Server | PowerShell Only |
 |---|---|---|
-| Codex CLI | **36/36** passed, **10** failed calls of 119, **501 s** | 35/36, 44 of 208, 1094 s |
-| Gemini CLI | **36/36**, 5 of 90, **335 s** | 31/36, 5 of 150, 1195 s |
+| Codex CLI | **36/36** passed, **10**/119 failed calls, **501 s** | 35/36, 44/208, 1094 s |
+| Gemini CLI | **36/36**, 5/90 failed calls, **335 s** | 31/36, 5/150, 1195 s |
 
-Given the choice, the models moved their shell work to sill: all of it under Gemini CLI, most of it under Codex.
+In upstream `sill-bash-tests`, deterministic `winbench` reference Bash scripts also pass **17 / 17** vs **12 / 17** in Git Bash (which mangles `/api/v2/...` paths and orphans killed servers), and SWE-bench Verified failed shell calls drop from **18%** (PowerShell) to **4%**.
 
-### On everyday coding work, nothing is given up
-
-Two public benchmarks, limited to the tasks that work on native Windows at all, with Claude Code and DeepSeek's model. On these, all three shells solve about as many tasks (the differences are within run-to-run variation); sill gets there with fewer failed shell calls.
-
-**[Terminal-Bench 2.1](https://github.com/harbor-framework/terminal-bench-2-1)**, the 26 tasks whose reference solution runs on Windows (build software, process data, train and query models, crack ciphers, debug), two runs each:
-
-| | sill | Git Bash | PowerShell |
-|---|---|---|---|
-| tasks solved | 45/52 | 48/52 | 45/52 |
-| failed shell calls | **72 of 1,120 (6%)** | 78 of 1,150 (7%) | 89 of 1,033 (9%) |
-| turns | **1,100** | 1,302 | 1,429 |
-| time | **6.0 h** | 6.6 h | 6.3 h |
-
-Run without a model, the tasks' reference solutions (correct bash scripts) pass in sill as in Git Bash: 26 against 25.
-
-**[SWE-bench Verified](https://www.swebench.com)**, the 43 of 83 sampled tasks whose tests run on Windows (astropy, django, pytest, requests, sympy, ...), one run each:
-
-| | sill | Git Bash | PowerShell |
-|---|---|---|---|
-| tasks solved | 38/43 | 35/43 | 38/43 |
-| failed shell calls | **20 of 568 (4%)** | 29 of 613 (5%) | 75 of 409 (18%) |
-
-**Windows-boundary tasks** ([`winbench`](https://github.com/lemonadesaltbagel/sill-bash-tests)): 17 longer tasks where Windows gets in the way (MSVC and .NET builds, `.bat` and PowerShell scripts, a server to start and stop, a port or a file held by another process, GBK and UTF-8-BOM data, a CRLF merge, Unix-looking arguments such as API routes and Azure resource IDs), three runs each, on GitHub's runner and on a Chinese-locale Windows (code page 936):
-
-| | sill | Git Bash | PowerShell |
-|---|---|---|---|
-| tasks solved, en-US | 51/51 | 51/51 | 51/51 |
-| tasks solved, zh-CN | **45/45** | **45/45** | 42/45 |
-| turns, en-US / zh-CN | **431** / **375** | 509 / 384 | 471 / 404 |
-| failed shell calls, en-US / zh-CN | 7% / **3%** | 9% / 4% | 7% / 7% |
-
-Run without a model, the tasks' reference solutions pass in sill 17 of 17, in Git Bash 12: Git Bash rewrites `/api/v2/orders` or `/subscriptions/...` into `C:/Program Files/Git/...` before a program sees it, and its `kill` leaves a server running. Agents know these and work around them, at the cost of extra commands.
-
-Runs that say nothing about the shell aren't counted: where the model's API failed, a task's environment didn't build, or the agent looked up the task's tests or solution (on the machine or online). The runner reruns just those.
-
-**Bash itself:** brush's compatibility suite, with Git Bash as the reference, passes 2,435 of 2,933 runnable cases on Windows (83%). The rest are mostly Unix signals and job control (Windows has no equivalent), `coproc`, debugging options (`extdebug`, `functrace`), rarely used `declare` forms, and Git Bash's own differences, such as its `/usr/bin` paths.
-
-## Install
-
-With the installer script:
-
-1. Download `shill-windows-x64.zip` and `install-windows.ps1` from the [latest release](../../releases/latest).
-2. In PowerShell, run:
-
-       powershell -ExecutionPolicy Bypass -File install-windows.ps1 -Zip shill-windows-x64.zip -AddToPath -ClaudeCode
-
-The installer unpacks to `%LOCALAPPDATA%\Programs\shill` and links `shill.exe` to `bash.exe`. The options:
-- `-AddToPath` puts shill on your user PATH.
-- `-ClaudeCode` points Claude Code's Bash tool at shill, in `~\.claude\settings.json`. Your other settings are kept, and the old file is saved as `settings.json.bak`.
-- `-Antigravity` registers shill's MCP server (`~\.gemini\config\mcp_config.json`) and background-job hooks (`~\.gemini\config\hooks.json`).
-- `-Mcp codex,gemini,claude` adds shill's MCP server to any of these:
-  - Codex CLI (`~\.codex\config.toml`);
-  - Gemini CLI (`~\.gemini\settings.json`);
-  - Claude Desktop (`%APPDATA%\Claude\claude_desktop_config.json`).
-
-  Each is merged with what's there, and the old file is saved as `.bak`. Approvals stay as you've set them in the client.
-- `-Uninstall` removes the install folder and its user PATH entry.
-
-Run `shill --doctor` after installing to check bundled tools, `PATH`, toolchains, and detected harness configs.
-
-The installer changes nothing else. shill itself creates one folder: `\tmp` on the current drive, for `/tmp` (see [Known limits](#known-limits)).
-
-### With an agent harness
-
-| harness | how |
-|---|---|
-| Claude Code | `CLAUDE_CODE_GIT_BASH_PATH` = `...\shill\bash.exe` (what `-ClaudeCode` sets) |
-| opencode | `SHELL` = `...\shill\bash.exe` |
-| Codex CLI, Gemini CLI, Claude Desktop | As an MCP server: `-Mcp codex,gemini,claude` |
-| any MCP client | Command `...\shill\bash.exe`, arguments `--mcp` (stdio). Allow tool calls up to 11 minutes |
-| Antigravity lifecycle hooks | `shill.exe --hook pre-invocation` and `shill.exe --hook stop` |
-
-A harness that can only start programs from Windows PowerShell 5.1 should use the MCP server or a script file (`bash.exe script.sh`), not `bash.exe -c '...'` with quotes in the command: PowerShell 5.1 drops the inner double quotes when it builds the command line, so `& bash.exe -c 'printf "[%s]\n" "a b"'` prints `[a]n`.
-
-### The MCP server
-
-`bash.exe --mcp` gives the model four tools:
-- `bash` runs a command and returns its stdout, stderr and exit code. The working directory, exported variables, functions, aliases and options carry over to the next call (not `set -e`, and not unexported variables), however the command ends, its own `trap ... EXIT` included. Pass `cwd` to run a command in another directory without changing the session's `cwd`. Read-only inspection commands (`rg`, `git status`/`diff`/`log`, `ls`, `cat`, `find`, etc.) and `cwd`-scoped calls run in parallel without blocking each other. Long-running commands automatically move to the background after `wait_ms` (default 2 minutes, max 10) instead of being killed; pass an explicit `timeout_ms` to enforce a hard kill limit. With `run_in_background`, it starts a job immediately (set `is_daemon: true` for servers/watchers that should not block `bash_wait` or stop hooks).
-- `bash_wait` waits for one, several, or all active non-daemon background jobs (`mode`: `"any"` or `"all"`) with event-driven wakeups and MCP `notifications/progress` heartbeats. Pass `wait_ms: 0, include_daemons: true` to list all active jobs including daemons.
-- `bash_output` reads a background job's new output.
-- `bash_kill` stops a background job and everything it started.
-
-Session-mutating commands run one at a time; read-only inspection commands and `cwd`-scoped calls can execute concurrently. Chain commands that depend on each other in one call.
-
-Each command runs in a fresh shill process, inside a Job Object it joins before it starts. So a crash or a hang can't take the server down, and a timeout or `bash_kill` ends every program the command started. Programs a command leaves running are named in the output and adopted as daemon background jobs (so build/credential helpers don't block `bash_wait` or stop hooks, while still remaining stoppable with `bash_kill` and ending with the session).
-
-The first command runs in the project the client names (its MCP roots), if it offers one. Otherwise it runs where the client started the server, or in your home folder when that's the client's own install folder (as Claude Desktop does). `SHILL_MCP_ROOT` sets it explicitly.
-
-Output is read as UTF-8; a line that isn't is read in the system's ANSI code page (GBK on Chinese Windows), which some programs write into a pipe whatever the console's is. Java does so since JDK 18, and loses what that code page can't hold (Chinese comes out as `??` on English Windows), so the server sets `JAVA_TOOL_OPTIONS=-Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8` for its commands, and leaves out the `Picked up JAVA_TOOL_OPTIONS` note each JVM prints for it. A value of your own (even an empty one) is kept.
-
-## What's inside
-
-**Running programs**
-- **Exact arguments:** command lines are encoded for each target, using the C runtime's rules for `.exe` and cmd.exe's rules for `.bat`/`.cmd`. `*` and `?` arrive as typed.
-- **Long argument lists:** shill's own tools and the bundled GNU tools accept any number of arguments, past Windows' 32,767-character limit, through an args file. Other programs that hit the limit fail with "Argument list too long" and a note on what to use instead.
-- **`#!` scripts** run through their interpreter: `./build.sh`, `./gradlew`, `#!/usr/bin/env python3`. `sh` is shill.
-- **`cmd /c '... >nul'`:** Claude Code rewrites `>nul` to `>/dev/null`; shill reads that back as `nul`.
-- **`exec`** runs the program and exits with its status, so wrapper scripts work.
-- **`apply_patch`**, the file-editing command Codex's models are trained on, takes its patch from stdin or as an argument, and keeps each file's line endings.
-- **Background jobs** (`server > log 2>&1 &`) don't hold the harness's output pipe. `kill`, `pkill` and `killall` end whole process trees, but never the harness or the Windows session's processes.
-
-**Paths and text**
-- **Paths:** `$PWD`, `~`, `$HOME` and `$TMPDIR` use `C:/...` form, and `/c/...` and `/tmp` work wherever the shell opens a file. An argument to another program is rewritten only when the whole argument is a `/c/...` path to something that exists (`python /d/work/solve.py` gets `D:/work/solve.py`); switches like `/c` or `/s`, a bare drive, a path that doesn't exist and `--opt=/c/...` reach the program as written.
-- **No console windows:** a shell started without a console, as Claude Code starts it, gets one invisible UTF-8 console. No window opens per command, and Windows' messages arrive readable.
-- **Error messages:** system errors use POSIX wording ("No such file or directory"), not Windows' sentence in the user's language.
-- **git** prints non-ASCII paths unescaped.
-
-**Bash behavior**
-- `trap ... EXIT INT TERM`, process substitution (`diff <(a) <(b)`), `read -t`, `ulimit`, `$OSTYPE=msys`.
-- `$EUID` is a regular user's, even when elevated, as in Git Bash.
-
-**Package managers:** npm, npx, yarn and pnpm run `package.json` scripts in shill, unless you've configured a script shell. Scripts that look written for cmd.exe get a one-line note.
-
-**Visual C++:** `msvc-env [arch]` loads Visual Studio's C/C++ environment into the shell, cached: about 55 ms against 2 s for `vcvars64.bat`.
-
-**Bundled tools (all native Windows programs):**
-- **Built into shill:** the coreutils (uutils) and `find` (uutils findutils, printing `/` paths, also for `-exec`).
-- **GNU builds:** grep, sed, diffutils and make, with a UTF-8 code page, so any file name works (including names whose 8.3 short name is long in UTF-8, such as `文件 ü.txt`, which the C runtime's directory listing otherwise fails on).
-- **Others:** ripgrep, jq, and busybox-w32 for awk, xargs, patch, gzip and the rest.
-- **For Windows:** `ps`, `pgrep`, `pkill`, `killall`, `kill`, `lsof` (files and ports), `file`, `cygpath`, `nohup` and `setsid`.
-
-**Defaults for agents:**
-- UTF-8 Python.
-- No pagers, prompts or update notices.
-- Telemetry off.
-- English .NET and MSBuild messages.
-
-A value you've already set is kept. All of these are visible with `env`.
-
-### Settings
-
-| variable | effect |
-|---|---|
-| `SHILL_NO_ENV_DEFAULTS=1` | Turns the defaults above off, including package-manager script-shell injection and English for shill's own messages |
-| `SHILL_NO_TOOLS=1` | Stops shill from putting its bundled `tools\` directory on `PATH` |
-| `SHILL_MCP_ROOT=<dir>` | Overrides the MCP server's starting working directory |
-| `SHILL_EVENTS_DIR=<dir>` | Overrides the background job event spool directory used by `--hook` |
-| `LANG`, `LC_ALL`, `LC_MESSAGES` | A language other than English keeps shill's own messages in it |
-| `SHILL_CONSOLE_CP` | The code page of the invisible console (default 65001, UTF-8) |
-| `SHILL_TRACE=<file>` | Appends each invocation's arguments and working directory to the file, one JSON line each |
-
-## Known limits
-
-- **`/tmp` is `\tmp` on the current drive**, as Windows and Claude Code's own file tools read `/tmp/x`. shill creates the folder when it's missing. Mind three things:
-  - It's a different folder on each drive: what was written to `/tmp` while working on `D:` isn't there from `C:`.
-  - It's created at the drive's root and inherits that folder's permissions: on a machine several people use, the others can typically change files in it, as in a `/tmp` without the sticky bit.
-  - Use `$TMPDIR` (your user's temporary folder) for anything private.
-- **Windows has no signals.** Traps for INT and TERM are accepted and listed, but only `EXIT`, `ERR`, `DEBUG` and `RETURN` run (in subshells and functions as in bash). `kill` ends processes.
-- **Unsupported:** `coproc`, stopped jobs (`fg` after Ctrl+Z), passing descriptors above 2 to a program, `exec -a`, and `cp <(cmd) file`.
-- **Programs a finished command leaves running keep running** (`start`, an editor, a build daemon), as from a terminal. A command killed before it finishes, by a harness's timeout for one, takes everything it started with it. Through the MCP server, such leftovers become a background job of the session and end with it.
-- **Java writes its console output in the ANSI code page** when it goes to a pipe (JDK 18 and later), so through `bash.exe -c` non-ASCII text from Java arrives garbled (GBK on Chinese Windows) or as `??` (characters the code page can't hold). shill doesn't change Java's settings there, since the fix makes every JVM print a note on stderr, which breaks scripts that read `java -version 2>&1`. To get UTF-8, set `JAVA_TOOL_OPTIONS=-Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8` in your environment. The MCP server does this for you.
-- **Process substitution** passes a named pipe (`\\.\pipe\...`), which programs open like a file.
-- **Elevation:** when shill runs elevated, network drives mapped in your normal session aren't visible to it, as for any elevated program.
-- **No `sudo`, `apt` or `systemctl`:** shill doesn't emulate Linux administration. These commands fail with a note naming the Windows way.
-
-## Build from source
-
-You need a Windows machine with Rust (the version in `rust-toolchain.toml`) and Visual Studio's C++ tools:
-
-    cargo build --release -p shill
-
-This gives `target\release\bash.exe` and `target\release\shill.exe`. The bundled tools are cross-built on Linux with mingw-w64:
-- `scripts/build-busybox.sh`
-- `scripts/build-gnu-tools.sh`
-- `scripts/fetch-tools.sh` (pinned and checksummed)
-
-`scripts/package-windows.ps1` assembles the zip, and `scripts/dist-check.sh` checks it on a PATH with only Windows' own directories. `.github/workflows/build.yml` runs all of this, and publishes a release for a `v*` tag.
-
-## Layout
-
-| path | what |
-|---|---|
-| `crates/shill` | The `shill` package (`bash.exe` and `shill.exe`), console and environment setup, MCP server (`src/mcp.rs`), lifecycle hooks (`src/hooks.rs`), and integration tests |
-| `crates/shill-winargs` | argv to Windows command line, checked against `spec/argv-test-vectors.json` |
-| `crates/shill-errno` | POSIX wording for Windows error codes |
-| `third_party/brush` | The Bash interpreter, vendored; shill/sill changes are marked `shill:` / `sill:` |
-| `third_party/findutils`, `third_party/uucore`, `third_party/uu_ls` | uutils crates, vendored for small changes, marked `shill:` / `sill:` |
-| `third_party/gnu-tools`, `third_party/busybox-w32` | What the GNU and busybox builds add: a UTF-8 manifest, the args-file shim, a sed patch |
-| `scripts/` | Building the tools, packaging, installing, and checking the distribution |
-
-See [CHANGELOG.md](CHANGELOG.md) for what each release changed.
+</details>

@@ -3263,7 +3263,7 @@ dependencies = [
 
 [[package]]
 name = "shill"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "brush-core",
  "brush-shell",

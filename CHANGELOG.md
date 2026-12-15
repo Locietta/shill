@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.8.1 (2026-12-15)
+
+### Windows compatibility & Bash 5.3 correctness
+- **Windows `ln -s`, `cd -P`, and `-ef` file identity**: added a hardened Windows `ln -s` fast path (`/` → `\` target normalization, `symlink_dir` for directory targets, refusing to overwrite real directories under `-f`/`-sfT`, refusing same-file `ln -sf a a`, and rollback-safe backup/restore on `CreateSymbolicLinkW` failure); fixed `cd -P ..` to resolve the physical working directory before joining relative components; implemented Windows `[[ a -ef b ]]` via `GetFileInformationByHandle` volume serial + 64-bit file index.
+- **Named-pipe process substitution streaming (`cp` & `tee`)**: in-process streaming for `cp <(cmd) file`, `cp file >(cmd)`, `cp <(a) >(b)`, and `cmd | tee >(other)`, plus `FlushFileBuffers` and RAII draining of active `>(cmd)` tasks before exit.
+- **Relative & empty `PATH` handling after `cd`**: POSIX empty `:` `PATH` entries resolve against the shell's virtual `working_dir`, Win32 `CreateProcessW` resolves relative launch images against `command.working_dir` while preserving relative `$_` / lookup display, and `compgen -A command` searches relative/empty `PATH` entries against the shell's `working_dir`.
+- **Bundled `printenv` & Windows `ulimit` defaults**: added `printenv.exe` (busybox-w32 applet) to the Windows package, added `ulimit -l` and `-m` reporting native `unlimited` defaults (without faking Linux host limits), and synthesized `HOME` when launched with a stripped environment.
+- **Bash 5.3 `export`, `hash`, `break`/`continue`, and POSIX special-builtin semantics**:
+  - `export`: dynamic `export "$assignment"` / `command export k=v` without double-expansion, identifier validation (`not a valid identifier`, exit 1), arithmetic array keys (`export arr=([2+2]=v)`), `export -f` missing-function attribution + exit 1, readonly continue outside POSIX (also in `declare`/`readonly`/`unset`), builtin `--help` printed to stdout (exit 2), and fatal special-builtin usage errors in non-interactive POSIX mode (suppressed by `command` and tested contexts).
+  - `hash`: per-command hit counting, `hash` / `hash -l` formatting, skipping builtins/functions, `command -p` default paths & caching, forward-slash `hash -t`/`-l` paths, and `CommandPathNotFound` (exit 127) for missing explicit/hashed paths.
+  - `break`/`continue`: per-scope RAII `loop_depth` tracking (reset in explicit `( ... )` subshells, inherited in `$(...)`/`<(...)`), Bash 5.3 exit codes, and `break`/`continue` error handling.
+
+### Testing, CI & documentation
+- **GNU Bash 5.3.20 golden compat gate**: replaced the Git Bash oracle and Linux push runner with recorded GNU Bash 5.3.20 golden fixtures (`tests/compat/bash-5.3-golden.json`, refreshed via `scripts/refresh-bash-golden.sh` using WSL or Docker `bash:5.3`), running all 3,016 cases natively on Windows in ~40 s with zero Git Bash on `PATH` (**2,524 / 3,016** passing; **+75** vs v0.8.0) and a categorized `baseline-windows.txt` (`todo-bug`, `windows-contract`, `windows-unsupported`, `fixture-artifact`).
+- **Faster CI & local builds**: parallelized Windows jobs with cached bundled `tools` and `Swatinem/rust-cache`, tag-build reuse of verified `main` artifacts for fast releases, and leaner dev debuginfo (`debug = "line-tables-only"`, deps `debug = false`, `[[bin]] test = false`).
+- **Rewritten `README.md`**: agent-first structure with Scoop & ZIP quick install, live speed/MCP benchmarks (`1.7 ms` warm MCP, `30 ms` CLI vs `58 ms` Git Bash & `346–473 ms` PowerShell), complete MCP tool & `SHILL_*` tables, and a pruned collapsible upstream benchmark archive.
+
 ## 0.8.0 (2026-12-15)
 
 ### Performance & MCP architecture

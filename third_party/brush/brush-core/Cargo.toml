@@ -60,13 +60,13 @@ tokio = { version = "1.52.3", features = [
     "time",
 ] }
 
-# sill: POSIX wording for Windows errors (crates/sill-errno).
-[dependencies.sill-errno]
-path = "../../../crates/sill-errno"
+# shill: POSIX wording for Windows errors (crates/shill-errno).
+[dependencies.shill-errno]
+path = "../../../crates/shill-errno"
 
 [target.'cfg(windows)'.dependencies]
-# sill: the argv -> command-line encoder, checked against spec/argv-test-vectors.json.
-sill-winargs = { path = "../../../crates/sill-winargs" }
+# shill: the argv -> command-line encoder, checked against spec/argv-test-vectors.json.
+shill-winargs = { path = "../../../crates/shill-winargs" }
 # sill: named pipes for process substitution arguments (sys/windows/psub.rs).
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",

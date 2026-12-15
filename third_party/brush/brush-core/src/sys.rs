@@ -57,3 +57,23 @@ pub use platform::terminal;
 pub(crate) use platform::users;
 
 pub use platform::PlatformError;
+
+/// shill: cancels any process-substitution listeners that were never opened by a command
+/// (prevents thread/handle leaks across commands in persistent MCP workers).
+pub fn cancel_unconnected_psubs() {
+    #[cfg(windows)]
+    psub::cancel_unconnected_pipes();
+}
+
+/// shill: normalizes an exported environment list into the shell's internal form
+/// (e.g., POSIX-style `PATH`, slashed `HOME`/`TMPDIR` on Windows).
+pub fn normalize_exported_env(vars: Vec<(String, String)>) -> Vec<(String, String)> {
+    #[cfg(windows)]
+    {
+        windows::env::collect_host_env_vars(vars).collect()
+    }
+    #[cfg(not(windows))]
+    {
+        vars
+    }
+}

@@ -458,8 +458,8 @@ dependencies = [
  "rand 0.10.3",
  "rpds",
  "serde",
- "sill-errno",
- "sill-winargs",
+ "shill-errno",
+ "shill-winargs",
  "strum",
  "strum_macros",
  "tempfile",
@@ -3991,6 +3991,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "shill-errno"
+version = "0.1.0"
+
+[[package]]
+name = "shill-winargs"
+version = "0.1.0"
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4026,14 +4034,6 @@ dependencies = [
  "errno",
  "libc",
 ]
-
-[[package]]
-name = "sill-errno"
-version = "0.1.0"
-
-[[package]]
-name = "sill-winargs"
-version = "0.1.0"
 
 [[package]]
 name = "simd-adler32"
@@ -5790,7 +5790,7 @@ dependencies = [
  "sha2",
  "sha3",
  "shake",
- "sill-errno",
+ "shill-errno",
  "sm3",
  "thiserror 2.0.21",
  "unic-langid",

@@ -152,7 +152,7 @@ impl CommandFgControlExt for std::process::Command {
 /// Rust std leaves an argument without spaces or quotes unquoted, `*.txt` included.
 /// Programs built with wildcard expansion (MinGW's default, MSVC's `setargv.obj`,
 /// busybox-w32, uutils' `wild`) then expand it themselves, so `find . -name '*.txt'`
-/// got file names instead of the pattern. `sill_winargs` also quotes `*` and `?`
+/// got file names instead of the pattern. `shill_winargs` also quotes `*` and `?`
 /// (spec/argv-test-vectors.json; checked against the real UCRT parser in CI).
 ///
 /// `.bat`/`.cmd` targets keep std's cmd.exe escaping (its CVE-2024-24576 fix), which
@@ -169,17 +169,19 @@ pub(crate) fn push_args(
         // Git Bash's `//c`-style switch escape means `/c` to a native program.
         let args: Vec<String> = args
             .into_iter()
-            .map(|a| match sill_winargs::msys_double_slash_switch(&a) {
+            .map(|a| match shill_winargs::msys_double_slash_switch(&a) {
                 Some(single) => single.to_owned(),
                 None => a,
             })
             .collect();
 
-        // sill's own tools (busybox in `SILL_TOOLS_DIR`) take the shell's `/c/...` path
+        // shill: check the tools directory once for all argument handling in this spawn.
+        let bundled = is_shill_tool(program);
+        // shill's own tools (busybox in `SHILL_TOOLS_DIR`) take the shell's `/c/...` path
         // dialect, like the bundled coreutils: `find /c/...` found nothing before. Other
         // programs' arguments are never rewritten.
-        let args: Vec<String> = if is_sill_tool(program) {
-            let patterns = sill_winargs::tool_pattern_args(&program.file_stem().unwrap_or_default().to_string_lossy(), &args);
+        let args: Vec<String> = if bundled {
+            let patterns = shill_winargs::tool_pattern_args(&program.file_stem().unwrap_or_default().to_string_lossy(), &args);
             args.into_iter()
                 .zip(patterns)
                 .map(|(a, pattern)| if pattern { a } else { map_tool_arg(&a).unwrap_or(a) })
@@ -199,8 +201,8 @@ pub(crate) fn push_args(
             // never a bare drive (`/c`, `/s`: switches), never text that only starts like one.
             args.into_iter().map(|a| map_native_arg(&a).unwrap_or(a)).collect()
         };
-        // sill's bundled jq writes CRLF unless -b; `$(jq -r .x)` then kept a CR.
-        let args = if is_sill_tool(program)
+        // shill's bundled jq writes CRLF unless -b; `$(jq -r .x)` then kept a CR.
+        let args = if bundled
             && program.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("jq"))
             && !args.iter().any(|a| a == "-b" || a == "--binary")
         {
@@ -209,11 +211,14 @@ pub(crate) fn push_args(
             args
         };
 
-        // sill's GNU tools take their arguments from a file when a command line can't
+        // shill's GNU tools take their arguments from a file when a command line can't
         // hold them (third_party/gnu-tools/shim.c).
-        let args = if is_sill_tool(program) && takes_args_file(program) && args.iter().map(|a| a.len() + 3).sum::<usize>() > 30_000 {
+        let args = if bundled
+            && takes_args_file(program)
+            && args.iter().map(|a| a.len() + 3).sum::<usize>() > 30_000
+        {
             match write_args_file(&args) {
-                Some(file) => vec!["--sill-args-file".to_owned(), file],
+                Some(file) => vec!["--shill-args-file".to_owned(), file],
                 None => args,
             }
         } else {
@@ -223,7 +228,7 @@ pub(crate) fn push_args(
         let is_batch = program.extension().is_some_and(|ext| {
             ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd")
         });
-        if sill_winargs::is_cmd_exe(program) {
+        if shill_winargs::is_cmd_exe(program) {
             // cmd.exe reads the text after /c nearly raw, not with CRT rules; see
             // `encode_cmd_exe_args`. (`cmd /c 'call "C:\...\vcvars64.bat" && cl ...'`
             // failed this way for every environment in the agent end-to-end run.)
@@ -231,14 +236,14 @@ pub(crate) fn push_args(
             // see `cmd_dev_null_redirects`.
             let args: Vec<String> = args
                 .iter()
-                .map(|a| sill_winargs::cmd_dev_null_redirects(a).into_owned())
+                .map(|a| shill_winargs::cmd_dev_null_redirects(a).into_owned())
                 .collect();
             // `cmd /c build.bat` with the variable that keeps cmd out of the current
             // folder (Claude Code sets it); see `cmd_local_batch`.
             let dir = command.get_current_dir().map(std::path::Path::to_path_buf);
             let here = |name: &str| dir.as_ref().map_or_else(|| std::path::PathBuf::from(name), |d| d.join(name)).is_file();
-            let args = sill_winargs::cmd_local_batch(&args, here).unwrap_or(args);
-            let line = sill_winargs::encode_cmd_exe_args(&args).map_err(|err| {
+            let args = shill_winargs::cmd_local_batch(&args, here).unwrap_or(args);
+            let line = shill_winargs::encode_cmd_exe_args(&args).map_err(|err| {
                 std::io::Error::new(std::io::ErrorKind::InvalidInput, err.to_string())
             })?;
             command.raw_arg(line);
@@ -249,7 +254,7 @@ pub(crate) fn push_args(
             command.args(args);
         } else {
             for arg in &args {
-                let quoted = sill_winargs::quote_exe_arg(arg).map_err(|err| {
+                let quoted = shill_winargs::quote_exe_arg(arg).map_err(|err| {
                     std::io::Error::new(std::io::ErrorKind::InvalidInput, err.to_string())
                 })?;
                 command.raw_arg(quoted);
@@ -292,15 +297,21 @@ fn takes_args_file(program: &std::path::Path) -> bool {
 fn write_args_file(args: &[String]) -> Option<String> {
     use std::sync::atomic::{AtomicU32, Ordering};
     static N: AtomicU32 = AtomicU32::new(0);
-    let path = std::env::temp_dir().join(format!("sill-gnuargs-{}-{}.txt", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let path = std::env::temp_dir().join(format!("shill-gnuargs-{}-{}.txt", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
     std::fs::write(&path, args.join("\0")).ok()?;
     Some(path.to_string_lossy().into_owned())
 }
 
-/// sill: whether `program` is one of sill's bundled tools (in `SILL_TOOLS_DIR`).
+/// shill: the bundled tools directory, treating an empty value as unset.
 #[cfg(windows)]
-fn is_sill_tool(program: &std::path::Path) -> bool {
-    let Some(dir) = std::env::var_os("SILL_TOOLS_DIR") else {
+pub(crate) fn tools_dir() -> Option<std::ffi::OsString> {
+    std::env::var_os("SHILL_TOOLS_DIR").filter(|v| !v.is_empty())
+}
+
+/// shill: whether `program` is one of shill's bundled tools (in `SHILL_TOOLS_DIR`).
+#[cfg(windows)]
+fn is_shill_tool(program: &std::path::Path) -> bool {
+    let Some(dir) = tools_dir() else {
         return false;
     };
     let norm = |p: &std::path::Path| p.to_string_lossy().replace('/', "\\").to_lowercase();

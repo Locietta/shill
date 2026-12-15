@@ -1,5 +1,5 @@
-# Checks the packaged sill (scripts/package-windows.ps1) the way agents use it, on a
-# machine with no Git: run with dist\sill\bash.exe and PATH=C:\Windows\System32.
+# Checks the packaged shill (scripts/package-windows.ps1) the way agents use it, on a
+# machine with no Git: run with dist\shill\bash.exe and PATH=C:\Windows\System32.
 # Prints PASS/FAIL per check; exits 1 if any fail.
 
 fails=0
@@ -13,7 +13,7 @@ check() { # name, expected, actual
     fi
 }
 
-work="${TMPDIR:-/tmp}/sill-dist-check-$$"
+work="${TMPDIR:-/tmp}/shill-dist-check-$$"
 mkdir -p "$work/src/sub" && cd "$work" || exit 1
 printf 'alpha 1\nbeta 2\nTODO gamma 3\n' > src/a.txt
 printf 'TODO delta\n' > src/sub/b.py
@@ -26,9 +26,9 @@ check "grep -rn" "src/a.txt:3:TODO gamma 3|src/sub/b.py:1:TODO delta" \
 check "grep -c / -E" "2" "$(grep -cE '^(alpha|beta)' src/a.txt)"
 check "grep no match exit 1" "1" "$(grep -q nomatch src/a.txt; echo $?)"
 if command -v make >/dev/null; then
-    printf 'all:\n\t@echo "make via $$(basename "$$0")"\n' > Makefile.sill-check
-    check "GNU make, recipes in sill" "make via sh.exe" "$(make -s -f Makefile.sill-check | tr -d '\r')"
-    rm -f Makefile.sill-check
+    printf 'all:\n\t@echo "make via $$(basename "$$0")"\n' > Makefile.shill-check
+    check "GNU make, recipes in shill" "make via sh.exe" "$(make -s -f Makefile.shill-check | tr -d '\r')"
+    rm -f Makefile.shill-check
 fi
 check "ps aux lists this shell" "yes" "$(ps aux | grep -q "$$" && echo yes)"
 check "cygpath -w" 'C:\Windows' "$(cygpath -w /c/Windows)"
@@ -76,10 +76,10 @@ check "ls hides dotfiles" "crlf.txt d1 d2 lf.txt src" "$(touch .hidden; ls | tr 
 check "PATH is POSIX form" "posix" "$(case "$PATH" in *";"*) echo windows;; /*) echo posix;; *) echo other;; esac)"
 check "find /c/... (busybox gets the drive path)" "cmd.exe" "$(find /c/Windows/System32 -maxdepth 1 -iname cmd.exe | sed 's|.*/||' | tr 'A-Z' 'a-z')"
 check "cmd //c (Git Bash idiom)" "via-double-slash" "$(cmd //d //c echo via-double-slash | tr -d '\r')"
-win="$TEMP\\sill dist check"; mkdir -p "$win" && printf '@echo from-bat\r\n' > "$win\\m.bat"
+win="$TEMP\\shill dist check"; mkdir -p "$win" && printf '@echo from-bat\r\n' > "$win\\m.bat"
 check "cmd /c '<string>' with quoted path" "from-bat|ok" "$(cmd.exe /c "call \"$win\\m.bat\" && echo ok" | tr -d '\r' | tr '\n' '|' | sed 's/|$//')"
-echo shared > /tmp/sill-dist-share.txt
-check "/tmp shared with a native program" "shared" "$(cmd.exe /d /c type '\tmp\sill-dist-share.txt' | tr -d '\r')"
+echo shared > /tmp/shill-dist-share.txt
+check "/tmp shared with a native program" "shared" "$(cmd.exe /d /c type '\tmp\shill-dist-share.txt' | tr -d '\r')"
 mkdir -p ext && touch ext/a.tmp ext/b.tmp ext/keep.txt
 find ext -name '*.tmp' -exec rm {} \;
 check "find -exec rm (external rm)" "keep.txt" "$(ls ext)"
@@ -94,6 +94,6 @@ check "OSTYPE" "msys" "$OSTYPE"
 check "uname -s (as Git Bash: MINGW64_NT-<version>)" "MINGW64_NT" "$(uname -s | cut -d- -f1)"
 check "uname -o" "Msys" "$(uname -o)"
 
-cd / && rm -rf "$work" "$win" /tmp/sill-dist-share.txt
+cd / && rm -rf "$work" "$win" /tmp/shill-dist-share.txt
 echo "dist-check: $fails failure(s)"
 [[ $fails -eq 0 ]]

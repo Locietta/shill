@@ -24,7 +24,8 @@ pub(crate) fn get_host_env_vars() -> impl Iterator<Item = (String, String)> {
 /// Collects and normalizes a set of environment variables. Exposed as a
 /// pure function (taking the source iterator) so it can be unit-tested
 /// without touching the process environment.
-fn collect_host_env_vars<I>(source: I) -> std::collections::btree_map::IntoIter<String, String>
+// shill: pub(crate) so `sys::normalize_exported_env` can reuse host normalization in MCP workers.
+pub(crate) fn collect_host_env_vars<I>(source: I) -> std::collections::btree_map::IntoIter<String, String>
 where
     I: IntoIterator<Item = (String, String)>,
 {

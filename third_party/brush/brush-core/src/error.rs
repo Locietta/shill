@@ -79,7 +79,7 @@ pub enum ErrorKind {
     WorkingDirMissing(PathBuf),
 
     /// Failed to execute command.
-    #[error("failed to execute command '{0}': {msg}", msg = sill_errno::message(.1))]
+    #[error("failed to execute command '{0}': {msg}", msg = shill_errno::message(.1))]
     FailedToExecuteCommand(String, #[source] std::io::Error),
 
     /// History item was not found.
@@ -186,7 +186,7 @@ pub enum ErrorKind {
     InvalidRegexError(fancy_regex::Error, String),
 
     /// An I/O error occurred. (sill: Windows errors in POSIX wording.)
-    #[error("i/o error: {msg}", msg = sill_errno::message(.0))]
+    #[error("i/o error: {msg}", msg = shill_errno::message(.0))]
     IoError(#[from] std::io::Error),
 
     /// Invalid substitution syntax.
@@ -489,10 +489,10 @@ pub fn unimp<T>(msg: &'static str) -> Result<T, Error> {
     Err(ErrorKind::Unimplemented(msg).into())
 }
 
-/// sill: an I/O error as `strerror` words it, without Rust's ` (os error N)`: "No such file
-/// or directory" (Windows errors in POSIX wording too; see crates/sill-errno).
+/// shill: an I/O error as `strerror` words it, without Rust's ` (os error N)`: "No such file
+/// or directory" (Windows errors in POSIX wording too; see crates/shill-errno).
 pub fn io_message(err: &std::io::Error) -> String {
-    let full = sill_errno::message(err);
+    let full = shill_errno::message(err);
     match full.find(" (os error ") {
         Some(at) => full[..at].to_owned(),
         None => full,

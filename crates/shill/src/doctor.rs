@@ -37,13 +37,13 @@ fn collect_report() -> String {
     let tools_dir = env_var_os("TOOLS_DIR")
         .map(PathBuf::from)
         .or_else(|| exe.as_ref()?.parent().map(|p| p.join("tools")))
-        .filter(|d| d.is_dir());
+        .filter(|d| is_dir(d));
     match tools_dir {
         Some(ref dir) => {
             let missing: Vec<&str> = EXPECTED_TOOLS
                 .iter()
                 .copied()
-                .filter(|t| !dir.join(format!("{t}.exe")).is_file() && !dir.join(t).is_file())
+                .filter(|t| !is_file(&dir.join(format!("{t}.exe"))) && !is_file(&dir.join(t)))
                 .collect();
             if missing.is_empty() {
                 let _ = writeln!(out, "  tools: ok ({})", display_path(dir));
@@ -77,10 +77,11 @@ fn collect_report() -> String {
     let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
+    let path_exts = path_exts();
     let (have, missing): (Vec<&str>, Vec<&str>) = DEV_TOOLCHAINS
         .iter()
         .copied()
-        .partition(|t| find_on_path(&path_dirs, t).is_some());
+        .partition(|t| find_on_path(&path_dirs, &path_exts, t).is_some());
     let _ = writeln!(
         out,
         "  toolchains: {}",
@@ -94,12 +95,12 @@ fn collect_report() -> String {
         let _ = writeln!(out, "  not on PATH: {}", missing.join(", "));
     }
 
-    if let Some(bash) = find_on_path(&path_dirs, "bash") {
+    if let Some(bash) = find_on_path(&path_dirs, &path_exts, "bash") {
         let _ = writeln!(out, "  first bash on PATH: {}", display_path(&bash));
     }
-    if let Some(py3) = find_on_path(&path_dirs, "python3") {
+    if let Some(py3) = find_on_path(&path_dirs, &path_exts, "python3") {
         let _ = writeln!(out, "  python3 on PATH: {}", display_path(&py3));
-    } else if find_on_path(&path_dirs, "python").is_some() {
+    } else if find_on_path(&path_dirs, &path_exts, "python").is_some() {
         let _ = writeln!(
             out,
             "  python3: falls back to `python` (SHILL_NO_ENV_DEFAULTS=1 disables)"
@@ -108,12 +109,17 @@ fn collect_report() -> String {
 
     #[cfg(windows)]
     {
-        let vswhere =
-            Path::new(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe");
+        let program_files_x86 = std::env::var_os("ProgramFiles(x86)")
+            .filter(|v| !v.is_empty())
+            .map_or_else(|| PathBuf::from(r"C:\Program Files (x86)"), PathBuf::from);
+        let vswhere = program_files_x86
+            .join("Microsoft Visual Studio")
+            .join("Installer")
+            .join("vswhere.exe");
         let _ = writeln!(
             out,
             "  msvc-env: {}",
-            if vswhere.is_file() {
+            if is_file(&vswhere) {
                 "Visual Studio detected"
             } else {
                 "Visual Studio not detected"
@@ -135,8 +141,16 @@ fn collect_report() -> String {
     out
 }
 
-fn find_on_path(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
-    let exts: Vec<String> = if cfg!(windows) {
+fn is_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file())
+}
+
+fn is_dir(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+fn path_exts() -> Vec<String> {
+    if cfg!(windows) {
         std::env::var("PATHEXT")
             .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into())
             .split(';')
@@ -145,9 +159,12 @@ fn find_on_path(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
             .collect()
     } else {
         vec![String::new()]
-    };
+    }
+}
+
+fn find_on_path(dirs: &[PathBuf], exts: &[String], name: &str) -> Option<PathBuf> {
     for dir in dirs {
-        for ext in &exts {
+        for ext in exts {
             let candidate = dir.join(format!("{name}{ext}"));
             if std::fs::metadata(&candidate).is_ok_and(|m| m.is_file() && m.len() > 0) {
                 return Some(candidate);

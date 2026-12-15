@@ -24,7 +24,8 @@ impl AsyncPipeReader {
         tokio::task::spawn_blocking(move || {
             let mut bytes = Vec::new();
             { reader }.read_to_end(&mut bytes)?;
-            Ok(crate::text::decode_output(&bytes))
+            // shill: zero-copy UTF-8 fast path.
+            Ok(crate::text::decode_output_owned(bytes))
         })
         .await
         .map_err(io::Error::other)?

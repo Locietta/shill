@@ -486,7 +486,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
 
         // shill: on Windows, python.org's installer provides `python.exe` without `python3.exe`
         // (and the Windows Store stand-in is skipped by `sys::fs::resolve_executable`). Fall back
-        // to `python` unless `SHILL_NO_ENV_DEFAULTS`/`SILL_NO_ENV_DEFAULTS` turns defaults off,
+        // to `python` unless `SHILL_NO_ENV_DEFAULTS` turns defaults off,
         // avoiding a wasted agent retry turn on `python3 -c ...`.
         #[cfg(windows)]
         let path = path.or_else(|| {
@@ -495,15 +495,12 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
             {
                 return None;
             }
-            let no_defaults = ["SHILL_NO_ENV_DEFAULTS", "SILL_NO_ENV_DEFAULTS"]
-                .iter()
-                .find_map(|name| {
-                    self.shell
-                        .env_str(name)
-                        .map(|v| v.into_owned())
-                        .or_else(|| std::env::var(name).ok())
-                        .filter(|v| !v.is_empty())
-                })
+            let no_defaults = self
+                .shell
+                .env_str("SHILL_NO_ENV_DEFAULTS")
+                .map(|v| v.into_owned())
+                .or_else(|| std::env::var("SHILL_NO_ENV_DEFAULTS").ok())
+                .filter(|v| !v.is_empty())
                 .is_some_and(|v| v != "0");
             if no_defaults {
                 return None;
@@ -514,15 +511,16 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
             }
         });
 
-        // sill: `cmd | less` where no `less` is installed (Windows has none without Git):
+        // shill: `cmd | less` where no `less` is installed (Windows has none without Git):
         // into a pipe or file a pager only copies, so it runs as the pager it would be
-        // there, sill's `cat` (see `execute_external_command`).
+        // there, shill's `cat` (see `execute_external_command`).
         #[cfg(windows)]
         let path = path.or_else(|| {
-            let tools = std::env::var_os("SILL_TOOLS_DIR")?;
+            // shill: an empty tools directory must never select cat.exe in the cwd.
+            let tools = sys::commands::tools_dir()?;
             let pager = matches!(
-                sill_winargs::needs_a_person(&self.command_name),
-                Some(sill_winargs::NeedsPerson::Pager)
+                shill_winargs::needs_a_person(&self.command_name),
+                Some(shill_winargs::NeedsPerson::Pager)
             ) && !self.command_name.contains(['/', '\\']);
             let to_terminal = self
                 .params
@@ -785,8 +783,8 @@ pub(crate) fn execute_external_command(
             );
             return Ok(ExecutionResult::general_error().into());
         }
-        match sill_winargs::needs_a_person(&stem) {
-            Some(sill_winargs::NeedsPerson::Editor) if !child_stdin_is_terminal => {
+        match shill_winargs::needs_a_person(&stem) {
+            Some(shill_winargs::NeedsPerson::Editor) if !child_stdin_is_terminal => {
                 let _ = writeln!(
                     context.stderr(),
                     "{}: no terminal here for an editor (these commands run for a program, \
@@ -795,9 +793,10 @@ pub(crate) fn execute_external_command(
                 );
                 return Ok(ExecutionResult::general_error().into());
             }
-            Some(sill_winargs::NeedsPerson::Pager)
+            Some(shill_winargs::NeedsPerson::Pager)
                 if !context.try_fd(openfiles::OpenFiles::STDOUT_FD).is_some_and(|f| f.is_terminal())
-                    && let Some(tools) = std::env::var_os("SILL_TOOLS_DIR")
+                    // shill: apply the same empty-directory rule to installed pagers.
+                    && let Some(tools) = sys::commands::tools_dir()
                     && Path::new(&tools).join("cat.exe").is_file() =>
             {
                 pager_cat = Path::new(&tools).join("cat.exe");
@@ -854,12 +853,13 @@ pub(crate) fn execute_external_command(
     match context.shell.process_launcher().spawn(request) {
         Ok(child) => {
             // sill: in a background job, the first native process started is its `$!`.
-            if let (Some(sink), Some(pid)) = (&context.shell.async_pid_sink, child.pid())
-                && sink.set(Some(pid)).is_ok()
-                && let Some(job) = &context.shell.background_job
-            {
-                // `kill $!` ends the whole job (see `sys::job`).
-                sys::job::register_background(pid, job);
+            // shill: register the Job Object before publishing `$!` so `kill $!` never races.
+            if let (Some(sink), Some(pid)) = (&context.shell.async_pid_sink, child.pid()) {
+                sink.set_if_unset(Some(pid), || {
+                    if let Some(job) = &context.shell.background_job {
+                        sys::job::register_background(pid, job);
+                    }
+                });
             }
             Ok(ExecutionSpawnResult::StartedProcess(child))
         }

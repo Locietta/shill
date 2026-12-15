@@ -260,6 +260,54 @@ impl Display for JobAnnotation {
     }
 }
 
+/// shill: event-driven slot for reporting a background job's `$!` PID without polling.
+pub(crate) struct ReportedPidSlot {
+    pid: std::sync::Mutex<Option<Option<sys::process::ProcessId>>>,
+    notify: tokio::sync::Notify,
+}
+
+impl ReportedPidSlot {
+    pub(crate) fn new() -> Self {
+        Self {
+            pid: std::sync::Mutex::new(None),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    pub(crate) fn get(&self) -> Option<Option<sys::process::ProcessId>> {
+        *self.pid.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn set_if_unset(&self, value: Option<sys::process::ProcessId>, on_first: impl FnOnce()) {
+        let mut guard = self.pid.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_none() {
+            on_first();
+            *guard = Some(value);
+            drop(guard);
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub(crate) async fn wait_settled(&self, timeout: std::time::Duration) {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.get().is_some() {
+            return;
+        }
+        #[cfg(any(unix, windows))]
+        {
+            let _ = tokio::time::timeout(timeout, notified).await;
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            // WASM builds lack Tokio's `time` feature; yield briefly via sys::tasks::sleep.
+            let _ = timeout;
+            futures::future::select(notified, Box::pin(sys::tasks::sleep(std::time::Duration::from_millis(2)))).await;
+        }
+    }
+}
+
 /// Encapsulates a set of processes managed by the shell as a single unit.
 pub struct Job {
     /// The tasks that make up the job.
@@ -279,7 +327,7 @@ pub struct Job {
 
     /// sill: for a job run as a task, the first native process it started, if any
     /// (see `Shell::async_pid_sink`).
-    reported_pid: Option<std::sync::Arc<std::sync::OnceLock<Option<sys::process::ProcessId>>>>,
+    reported_pid: Option<std::sync::Arc<ReportedPidSlot>>,
 }
 
 impl Display for Job {
@@ -488,23 +536,22 @@ impl Job {
                 JobTask::Internal(_) => (),
             }
         }
-        self.reported_pid.as_ref().and_then(|slot| slot.get().copied().flatten())
+        self.reported_pid.as_ref().and_then(|slot| slot.get().flatten())
     }
 
     /// sill: attaches the slot a task-run job's shell reports its first native process to.
     #[must_use]
     pub(crate) fn with_reported_pid(
         mut self,
-        slot: std::sync::Arc<std::sync::OnceLock<Option<sys::process::ProcessId>>>,
+        slot: std::sync::Arc<ReportedPidSlot>,
     ) -> Self {
         self.reported_pid = Some(slot);
         self
     }
 
-    /// sill: whether the job may still report a process: its task has neither started one
-    /// nor finished (the task settles the slot either way).
-    pub(crate) fn awaiting_reported_pid(&self) -> bool {
-        self.reported_pid.as_ref().is_some_and(|slot| slot.get().is_none())
+    /// shill: returns the event-driven slot for awaiting PID publication.
+    pub(crate) fn reported_pid_slot(&self) -> Option<std::sync::Arc<ReportedPidSlot>> {
+        self.reported_pid.clone()
     }
 
     /// Tries to retrieve the process group ID (PGID) of the job: that of its own process group,

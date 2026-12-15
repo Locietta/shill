@@ -9,12 +9,32 @@ use std::path::PathBuf;
 pub struct PathCache {
     /// The cache itself.
     cache: std::collections::HashMap<String, PathBuf>,
+    /// shill: last seen `PATH` value so mutating `PATH` invalidates stale automatic cache entries.
+    #[cfg_attr(feature = "serde", serde(default))]
+    last_path_env: Option<String>,
 }
 
 impl PathCache {
     /// Clears all elements from the cache.
     pub fn reset(&mut self) {
         self.cache.clear();
+        self.last_path_env = None;
+    }
+
+    /// shill: invalidates cached lookups if `PATH` has changed since the last observed value.
+    /// Does not clear on initial observation so explicit `hash -p` entries installed before
+    /// the first PATH lookup are preserved.
+    pub(crate) fn sync_path_env(&mut self, current_path: &str) {
+        match &self.last_path_env {
+            None => {
+                self.last_path_env = Some(current_path.to_owned());
+            }
+            Some(prev) if prev == current_path => {}
+            Some(_) => {
+                self.cache.clear();
+                self.last_path_env = Some(current_path.to_owned());
+            }
+        }
     }
 
     /// Returns the path associated with the given name.

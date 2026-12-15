@@ -12,10 +12,7 @@ pub fn run() {
             .collect();
         hooks::run_cli(&rest);
     }
-    if rest_args
-        .first()
-        .is_some_and(|a| a == NO_EDITOR_ARG || a == LEGACY_NO_EDITOR_ARG)
-    {
+    if rest_args.first().is_some_and(|a| a == NO_EDITOR_ARG) {
         eprintln!(
             "shill: git asked for an editor, and no one is at a terminal to use one: give the \
              message with -m (or --no-edit to keep the one it has)"
@@ -23,11 +20,38 @@ pub fn run() {
         std::process::exit(0);
     }
     #[cfg(windows)]
+    if rest_args.first().is_some_and(|a| a == console::HELPER_ARG) {
+        console::run_helper();
+    }
+    // shill: fast-path bundled coreutils dispatch BEFORE console/PATH/env_defaults/gitconfig
+    // initialization and BEFORE building the ~85-entry HashMap registry.
     if rest_args
         .first()
-        .is_some_and(|a| a == console::HELPER_ARG || a == console::LEGACY_HELPER_ARG)
+        .is_some_and(|a| a == brush_shell::bundled::DISPATCH_FLAG)
+        || (cfg!(windows)
+            && rest_args
+                .get(1)
+                .is_some_and(|a| a == brush_shell::bundled::DISPATCH_FLAG))
     {
-        console::run_helper();
+        #[cfg(windows)]
+        if !util::env_flag("NO_ENV_DEFAULTS") {
+            env_defaults::english_messages();
+        }
+        if let Some(code) = brush_shell::bundled::maybe_dispatch() {
+            std::process::exit(code);
+        }
+    }
+    // shill: persistent warm MCP worker (inherits console, PATH, and env defaults from the
+    // MCP server parent process, so skips redundant Windows startup work).
+    if rest_args.len() == 1 && rest_args[0] == mcp::WORKER_ARG {
+        #[cfg(windows)]
+        {
+            console::own_std_handles();
+            if !util::env_flag("NO_ENV_DEFAULTS") {
+                env_defaults::english_messages();
+            }
+        }
+        mcp::run_worker();
     }
     // A command of shill's MCP server: save the session's state as the shell ends. The
     // variable is the server's to this process only, so it isn't passed on.
@@ -35,12 +59,13 @@ pub fn run() {
         // SAFETY: the process is single-threaded here (before the shell's runtime starts).
         unsafe {
             std::env::remove_var(mcp::STATE_VAR);
-            std::env::remove_var(mcp::LEGACY_STATE_VAR);
         }
         brush_shell::session_state::save_on_exit(base.into());
     }
     trace_invocation(&args);
-    if rest_args.len() == 1 && rest_args[0] == "--help" {
+    let is_help = rest_args.len() == 1 && rest_args[0] == "--help";
+    let is_doctor = rest_args.len() == 1 && rest_args[0] == doctor::ARG;
+    if is_help {
         // What shill is, before brush's option list: `--help` is where an agent that meets an
         // unknown shell looks first.
         print!("{}", help_header());
@@ -57,22 +82,29 @@ pub fn run() {
     #[cfg(windows)]
     {
         console::own_std_handles();
-        console::ensure_invisible();
+        if !is_help {
+            console::ensure_invisible();
+        }
         tools::put_tools_dir_on_path();
-        tools::ensure_drive_tmp();
+        if !is_help && !is_doctor {
+            tools::ensure_drive_tmp();
+        }
         env_defaults::apply();
-        let rest_str: Vec<String> = rest_args
-            .iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        if let Some(note) = script_hint::hint(&rest_str, |name| std::env::var(name).ok()) {
-            eprintln!("{note}");
+        // shill: only allocate String argv for script_hint when running under an npm lifecycle.
+        if std::env::var_os("npm_lifecycle_event").is_some() {
+            let rest_str: Vec<String> = rest_args
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            if let Some(note) = script_hint::hint(&rest_str, |name| std::env::var(name).ok()) {
+                eprintln!("{note}");
+            }
         }
     }
     if rest_args.len() == 1 && rest_args[0] == mcp::ARG {
         mcp::serve();
     }
-    if rest_args.len() == 1 && rest_args[0] == doctor::ARG {
+    if is_doctor {
         doctor::run();
     }
 
@@ -92,7 +124,7 @@ shill {}: native Bash for Windows, for coding agents (https://github.com/Lociett
 
 Settings (environment): SHILL_CONSOLE_CP (code page, default 65001), SHILL_MCP_ROOT (where
 MCP commands start), SHILL_EVENTS_DIR (background job spool dir), SHILL_NO_ENV_DEFAULTS=1,
-SHILL_TRACE=FILE. Bundled tools are in SHILL_TOOLS_DIR (also mirrored to SILL_TOOLS_DIR).
+SHILL_TRACE=FILE. Bundled tools are in SHILL_TOOLS_DIR.
 
 Shell options (shill is a fork of sill/brush):
 
@@ -104,7 +136,6 @@ Shell options (shill is a fork of sill/brush):
 /// The argument that makes shill the editor git gets when no one is at a terminal (see
 /// `env_defaults::no_editor_for_git`).
 const NO_EDITOR_ARG: &str = "--shill-no-editor";
-const LEGACY_NO_EDITOR_ARG: &str = "--sill-no-editor";
 
 #[cfg_attr(
     not(windows),
@@ -128,7 +159,7 @@ fn format_trace_line(pid: u32, cwd: &str, argv: &[String]) -> String {
     line
 }
 
-/// `SHILL_TRACE=<file>` (or `SILL_TRACE`) appends each invocation's arguments and working
+/// `SHILL_TRACE=<file>` appends each invocation's arguments and working
 /// directory to the file, one JSON line each.
 fn trace_invocation(args: &[std::ffi::OsString]) {
     use std::io::Write as _;
@@ -153,12 +184,12 @@ fn trace_invocation(args: &[std::ffi::OsString]) {
     }
 }
 
-/// Started without a console (Claude Code starts the shell detached), sill would give every
+/// Started without a console (Claude Code starts the shell detached), shill would give every
 /// console program it runs a new console of its own, each with a window: one flashing up
 /// per command on the user's screen, and no console state shared between them (a `chcp`
 /// didn't carry from one program to the next). Git Bash (Cygwin) creates an
-/// invisible console for its programs in that case, and so does sill. Windows 11 24H2 and
-/// later have `AllocConsoleWithOptions` for it; on older versions sill attaches to the
+/// invisible console for its programs in that case, and so does shill. Windows 11 24H2 and
+/// later have `AllocConsoleWithOptions` for it; on older versions shill attaches to the
 /// windowless console of a short-lived helper process (`attach_helper_console`). If both
 /// fail, the launcher starts each program with `CREATE_NO_WINDOW` (brush-core
 /// `compose_std_command`).
@@ -167,9 +198,9 @@ fn trace_invocation(args: &[std::ffi::OsString]) {
 /// console programs (cmd, PowerShell 5.1, MSVC, ipconfig, ...) write in the console's code
 /// page: with the OEM default, their text in any non-ASCII language reached the model as
 /// mojibake, and characters outside the code page were lost as `?`. Under 65001 Windows'
-/// own messages also come out in English. Only a console sill created, or a windowless one
+/// own messages also come out in English. Only a console shill created, or a windowless one
 /// it was started with alone (`CREATE_NO_WINDOW`), is changed, never a terminal. Batch files are then read as UTF-8 too: ones saved in the old local
-/// code page with non-ASCII text misread, so `SILL_CONSOLE_CP=<code page>` (e.g. 936)
+/// code page with non-ASCII text misread, so `SHILL_CONSOLE_CP=<code page>` (e.g. 936)
 /// sets another one.
 #[cfg(windows)]
 mod console {
@@ -182,10 +213,9 @@ mod console {
 
     /// The argument that makes shill a console helper (see `attach_helper_console`).
     pub(crate) const HELPER_ARG: &str = "--shill-console-helper";
-    pub(crate) const LEGACY_HELPER_ARG: &str = "--sill-console-helper";
 
     /// `ALLOC_CONSOLE_OPTIONS`, declared here: the function is looked up at run time, so
-    /// sill still starts on Windows versions without it.
+    /// shill still starts on Windows versions without it.
     #[repr(C)]
     struct AllocConsoleOptions {
         mode: i32,
@@ -196,7 +226,7 @@ mod console {
     type AllocConsoleWithOptions =
         unsafe extern "system" fn(*const AllocConsoleOptions, *mut i32) -> i32;
 
-    /// Makes sill's own standard handles non-inheritable. Windows gives a child every
+    /// Makes shill's own standard handles non-inheritable. Windows gives a child every
     /// inheritable handle of its parent, so a background job (`server > log 2>&1 &`) kept a
     /// copy of the harness's stdout pipe and the harness never saw it close: opencode (and
     /// any `communicate()`-style runner) waited until its timeout. Children still get their
@@ -216,7 +246,7 @@ mod console {
         }
     }
 
-    /// Creates an invisible console if sill has none. Returns whether it did.
+    /// Creates an invisible console if shill has none. Returns whether it did.
     pub(crate) fn ensure_invisible() -> bool {
         // SAFETY: plain Win32 call; GetConsoleCP returns 0 when there's no console.
         if unsafe { GetConsoleCP() } != 0 {
@@ -226,7 +256,7 @@ mod console {
             return false;
         }
         // A new or attached console becomes the standard handles that weren't redirected;
-        // sill's own (the harness's pipes) must stay as they are.
+        // shill's own (the harness's pipes) must stay as they are.
         let ids: [STD_HANDLE; 3] = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
         // SAFETY: plain Win32 calls.
         let saved: Vec<HANDLE> = ids.iter().map(|&id| unsafe { GetStdHandle(id) }).collect();
@@ -245,12 +275,12 @@ mod console {
         ok
     }
 
-    /// Whether sill was started with a console of its own that has no window: what a
+    /// Whether shill was started with a console of its own that has no window: what a
     /// harness's `CREATE_NO_WINDOW` gives it (Node's `windowsHide`, Python's
-    /// `CREATE_NO_WINDOW`). That console is as much sill's as one it creates; it got the
+    /// `CREATE_NO_WINDOW`). That console is as much shill's as one it creates; it got the
     /// system's OEM code page (936 on a Chinese system), so console programs' text reached
     /// the harness in GBK. A console with a window, or a pseudoconsole (Windows Terminal,
-    /// VS Code), or one shared with the process that started sill, is someone's terminal.
+    /// VS Code), or one shared with the process that started shill, is someone's terminal.
     fn own_hidden_console() -> bool {
         use windows_sys::Win32::System::Console::{GetConsoleProcessList, GetConsoleWindow};
         // SAFETY: plain Win32 calls; the list holds as many entries as it's given room for.
@@ -263,12 +293,12 @@ mod console {
         }
     }
 
-    /// Sets the console's code pages: UTF-8, or `SHILL_CONSOLE_CP` / `SILL_CONSOLE_CP`.
+    /// Sets the console's code pages: UTF-8, or `SHILL_CONSOLE_CP`.
     fn set_code_page() {
         let cp = super::util::env_var("CONSOLE_CP")
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(65001);
-        // SAFETY: plain Win32 calls on sill's own console.
+        // SAFETY: plain Win32 calls on shill's own console.
         unsafe {
             SetConsoleOutputCP(cp);
             SetConsoleCP(cp);
@@ -299,9 +329,9 @@ mod console {
         }
     }
 
-    /// Earlier Windows (Cygwin's workaround, in short): start a helper (sill itself) with
+    /// Earlier Windows (Cygwin's workaround, in short): start a helper (shill itself) with
     /// `CREATE_NO_WINDOW`, which gives it a console with no window, attach to that console,
-    /// and let the helper go. The console lives on while sill is attached.
+    /// and let the helper go. The console lives on while shill is attached.
     fn attach_helper_console() -> bool {
         use std::os::windows::process::CommandExt as _;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -311,24 +341,28 @@ mod console {
         let Ok(mut helper) = std::process::Command::new(exe)
             .arg(HELPER_ARG)
             .env_remove("SHILL_TRACE")
-            .env_remove("SILL_TRACE")
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()
         else {
             return false;
         };
-        // The console exists from process creation; a retry covers a slow start.
+        // shill: wait for the helper's 1-byte readiness signal instead of blind 2 ms sleep polling.
+        if let Some(mut out) = helper.stdout.take() {
+            use std::io::Read as _;
+            let mut ready = [0u8; 1];
+            let _ = out.read(&mut ready);
+        }
         let mut attached = false;
-        for _ in 0..50 {
+        for _ in 0..10 {
             // SAFETY: plain Win32 call with the helper's process id.
             if unsafe { AttachConsole(helper.id()) } != 0 {
                 attached = true;
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            std::thread::yield_now();
         }
         // Closing its stdin ends the helper.
         drop(helper.stdin.take());
@@ -336,8 +370,11 @@ mod console {
         attached
     }
 
-    /// The helper: waits for its stdin to close, then exits.
+    /// The helper: signals readiness on stdout, waits for its stdin to close, then exits.
     pub(crate) fn run_helper() -> ! {
+        use std::io::Write as _;
+        let _ = std::io::stdout().write_all(b"1");
+        let _ = std::io::stdout().flush();
         let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
         std::process::exit(0)
     }
@@ -353,10 +390,10 @@ mod tools {
     /// Puts `<exe dir>\tools` first on `PATH`, so the bundled tools are the ones every
     /// command finds: deterministic GNU-style behaviour whatever else is installed
     /// (e.g. Git's MSYS tools, which re-parse their command lines). It's visible in
-    /// `$PATH`, and `SILL_NO_TOOLS=1` turns it off.
+    /// `$PATH`, and `SHILL_NO_TOOLS=1` turns it off.
     pub(crate) fn put_tools_dir_on_path() {
         let mut dirs = vec![];
-        // sill's own directory first, so `bash script.sh` and `#!/bin/bash` run sill, not
+        // shill's own directory first, so `bash script.sh` and `#!/bin/bash` run shill, not
         // whatever other bash.exe is on PATH (Git's, or WSL's launcher).
         if let Some(exe_dir) = real_exe().and_then(|e| e.parent().map(PathBuf::from)) {
             dirs.push(exe_dir);
@@ -364,11 +401,8 @@ mod tools {
         let no_tools = super::util::env_flag("NO_TOOLS");
         if !no_tools && let Some(dir) = tools_dir() {
             // SAFETY: called first thing in `main`, before the shell starts any threads.
-            // Mirror both SHILL_TOOLS_DIR and SILL_TOOLS_DIR so brush-core's bundled-tool
-            // detection and external scripts both find the tools directory.
             unsafe {
                 std::env::set_var("SHILL_TOOLS_DIR", &dir);
-                std::env::set_var("SILL_TOOLS_DIR", &dir);
             }
             dirs.push(dir);
         }
@@ -394,7 +428,7 @@ mod tools {
         unsafe { std::env::set_var("PATH", path) };
     }
 
-    /// `/tmp` in sill is what Windows makes of it: `\tmp` on the current drive, the same
+    /// `/tmp` in shill is what Windows makes of it: `\tmp` on the current drive, the same
     /// directory every program given a `/tmp/...` path opens (and Claude Code's file tools
     /// use). Create it if it's missing so `> /tmp/x` works; failures are ignored.
     pub(crate) fn ensure_drive_tmp() {
@@ -412,18 +446,23 @@ mod tools {
         }
     }
 
-    /// The executable's real path. Started through a link (winget puts one for a portable
-    /// package in its Links folder), `current_exe` is the link's path, whose directory has
-    /// no `tools`.
+    /// The executable's real path (cached once per process). Started through a link
+    /// (winget puts one for a portable package in its Links folder), `current_exe` is the
+    /// link's path, whose directory has no `tools`.
     fn real_exe() -> Option<PathBuf> {
-        let exe = std::env::current_exe().ok()?;
-        let Ok(real) = std::fs::canonicalize(&exe) else {
-            return Some(exe);
-        };
-        let real = real.to_string_lossy();
-        Some(PathBuf::from(
-            super::util::strip_verbatim_prefix(&real).into_owned(),
-        ))
+        static REAL_EXE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+        REAL_EXE
+            .get_or_init(|| {
+                let exe = std::env::current_exe().ok()?;
+                let Ok(real) = std::fs::canonicalize(&exe) else {
+                    return Some(exe);
+                };
+                let real = real.to_string_lossy();
+                Some(PathBuf::from(
+                    super::util::strip_verbatim_prefix(&real).into_owned(),
+                ))
+            })
+            .clone()
     }
 
     fn tools_dir() -> Option<PathBuf> {
@@ -436,7 +475,7 @@ mod tools {
 /// Agent-friendly defaults for the tools agents run (vetted against each
 /// tool's docs): UTF-8 Python output through pipes, English and quiet .NET/MSBuild, no
 /// prompts or pagers from git/npm/pip, telemetry off. Set only where the user hasn't set
-/// the variable; `SILL_NO_ENV_DEFAULTS=1` turns this off. All visible with `env`.
+/// the variable; `SHILL_NO_ENV_DEFAULTS=1` turns this off. All visible with `env`.
 #[cfg(windows)]
 mod env_defaults {
     const DEFAULTS: &[(&str, &str)] = &[
@@ -506,12 +545,12 @@ mod env_defaults {
         }
     }
 
-    /// Windows' messages (behind every "No such file" or "Access denied" that sill and its
+    /// Windows' messages (behind every "No such file" or "Access denied" that shill and its
     /// built-in tools print) come in the user's UI language, while the programs agents run
     /// (git, the GNU tools, Python, .NET with the defaults above) speak English, and a mix
-    /// of the two in one transcript is harder to read. So sill's own process prefers
+    /// of the two in one transcript is harder to read. So shill's own process prefers
     /// English, unless LC_ALL, LC_MESSAGES or LANG names another language. (Not inherited:
-    /// programs sill starts keep the user's language.)
+    /// programs shill starts keep the user's language.)
     pub(crate) fn english_messages() {
         let wanted = ["LC_ALL", "LC_MESSAGES", "LANG"]
             .iter()
@@ -539,8 +578,8 @@ mod env_defaults {
 
     /// git starts an editor when it wants a message (`git commit` without `-m`, `git merge`
     /// with a conflict resolved), and an editor with no one at a terminal waits until the
-    /// harness's timeout. When sill has no terminal and nothing names an editor for git,
-    /// git's editor is sill's [`NO_EDITOR_ARG`] helper: it says why and leaves the message
+    /// harness's timeout. When shill has no terminal and nothing names an editor for git,
+    /// git's editor is shill's [`NO_EDITOR_ARG`] helper: it says why and leaves the message
     /// as it is, so `git commit` stops with git's own "empty commit message" and
     /// `git commit --amend` or `git rebase --continue` keep theirs.
     fn no_editor_for_git() {

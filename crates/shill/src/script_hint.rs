@@ -1,7 +1,7 @@
-//! When sill runs a `package.json` script (as npm's, yarn's or pnpm's script shell) that
+//! When shill runs a `package.json` script (as npm's, yarn's or pnpm's script shell) that
 //! looks written for cmd.exe, it says so on stderr, then runs the script as written.
 //!
-//! sill is the default script shell on Windows (brush-core `sys::script_shell`). The few
+//! shill is the default script shell on Windows (brush-core `sys::script_shell`). The few
 //! scripts written for cmd.exe mostly fail loudly under bash, but two forms do something
 //! else without an error: `set NAME=value&& cmd` sets bash's positional parameters, not
 //! NAME, and `%NAME%` stays literal. A `.\x` path loses its backslashes. Guessing the

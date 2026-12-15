@@ -12,7 +12,7 @@ use common::{run, stdout_of};
 use std::path::{Path, PathBuf};
 
 fn scratch_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("sill-cc-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shill-cc-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -104,9 +104,9 @@ fn path_probe_is_posix_style() {
 #[cfg(windows)]
 fn appended_posix_path_entry_is_searched_and_children_get_windows_form() {
     let tools = scratch_dir("path");
-    std::fs::write(tools.join("sill-cc-probe.cmd"), "@echo probe-found\r\n").unwrap();
+    std::fs::write(tools.join("shill-cc-probe.cmd"), "@echo probe-found\r\n").unwrap();
     let script = format!(
-        "export PATH=\"$PATH:{}\"; sill-cc-probe; cmd.exe /d /c \"echo %PATH%\"",
+        "export PATH=\"$PATH:{}\"; shill-cc-probe; cmd.exe /d /c \"echo %PATH%\"",
         cc_path(&tools)
     );
     let out = stdout_of(&script);
@@ -231,10 +231,10 @@ fn dev_null_never_creates_a_nul_file() {
     assert!(names.is_empty(), "stray files: {names:?}");
 }
 
-/// Claude Code starts the shell detached, with no console. sill then creates an invisible
+/// Claude Code starts the shell detached, with no console. shill then creates an invisible
 /// one that the programs it runs share (as Git Bash does), instead of each program getting
 /// a console window of its own: a code page set by one program holds for the next, and
-/// sill's own output still goes to the harness's pipe.
+/// shill's own output still goes to the harness's pipe.
 #[test]
 #[cfg(windows)]
 fn detached_start_gets_one_shared_invisible_console() {
@@ -249,7 +249,7 @@ fn detached_start_gets_one_shared_invisible_console() {
         .creation_flags(DETACHED_PROCESS)
         .stdin(std::process::Stdio::null())
         .output()
-        .expect("run sill");
+        .expect("run shill");
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.starts_with("own-output"), "{text:?}");
     // "Active code page: 1252", in the system's language.
@@ -257,7 +257,7 @@ fn detached_start_gets_one_shared_invisible_console() {
 }
 
 /// That console is UTF-8, so console programs' text reaches the harness as UTF-8 (and
-/// Windows' own messages in English); `SILL_CONSOLE_CP` picks another code page.
+/// Windows' own messages in English); `SHILL_CONSOLE_CP` picks another code page.
 #[test]
 #[cfg(windows)]
 fn detached_console_is_utf8() {
@@ -268,12 +268,11 @@ fn detached_console_is_utf8() {
         cmd.args(["-c", "-l", script])
             .creation_flags(DETACHED_PROCESS)
             .stdin(std::process::Stdio::null())
-            .env_remove("SHILL_CONSOLE_CP")
-            .env_remove("SILL_CONSOLE_CP");
+            .env_remove("SHILL_CONSOLE_CP");
         if let Some((k, v)) = extra {
             cmd.env(k, v);
         }
-        let out = cmd.output().expect("run sill");
+        let out = cmd.output().expect("run shill");
         (
             String::from_utf8(out.stdout).expect("UTF-8 stdout"),
             String::from_utf8_lossy(&out.stderr).into_owned(),
@@ -291,12 +290,12 @@ fn detached_console_is_utf8() {
     assert!(out.contains("中文 Русский 😀"), "{out:?}");
     let (out, _) = run(None, "cmd.exe /d /c nosuchcommand_xyz 2>&1");
     assert!(out.contains("is not recognized"), "{out:?}");
-    let (out, _) = run(Some(("SILL_CONSOLE_CP", "437")), "chcp.com");
+    let (out, _) = run(Some(("SHILL_CONSOLE_CP", "437")), "chcp.com");
     assert!(out.trim_end().ends_with("437"), "{out:?}");
 }
 
-/// A harness that starts sill with `CREATE_NO_WINDOW` (Node's `windowsHide`) gives it a
-/// windowless console of its own, in the system's OEM code page: sill makes it UTF-8 too.
+/// A harness that starts shill with `CREATE_NO_WINDOW` (Node's `windowsHide`) gives it a
+/// windowless console of its own, in the system's OEM code page: shill makes it UTF-8 too.
 #[test]
 #[cfg(windows)]
 fn windowless_console_is_utf8() {
@@ -307,12 +306,11 @@ fn windowless_console_is_utf8() {
         cmd.args(["-c", "-l", "chcp.com; cmd.exe /d /c 'echo 中文 Русский 😀'"])
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(std::process::Stdio::null())
-            .env_remove("SHILL_CONSOLE_CP")
-            .env_remove("SILL_CONSOLE_CP");
+            .env_remove("SHILL_CONSOLE_CP");
         if let Some(cp) = cp {
-            cmd.env("SILL_CONSOLE_CP", cp);
+            cmd.env("SHILL_CONSOLE_CP", cp);
         }
-        String::from_utf8_lossy(&cmd.output().expect("run sill").stdout).into_owned()
+        String::from_utf8_lossy(&cmd.output().expect("run shill").stdout).into_owned()
     };
     let out = run(None);
     assert!(
@@ -331,8 +329,8 @@ fn windowless_console_is_utf8() {
     );
 }
 
-/// Before Windows 11 24H2 there's no AllocConsoleWithOptions; sill attaches to a helper's
-/// windowless console instead. `SILL_CONSOLE_FALLBACK=1` takes that path here too.
+/// Before Windows 11 24H2 there's no AllocConsoleWithOptions; shill attaches to a helper's
+/// windowless console instead. `SHILL_CONSOLE_FALLBACK=1` takes that path here too.
 #[test]
 #[cfg(windows)]
 fn detached_console_fallback_for_older_windows() {
@@ -346,13 +344,11 @@ fn detached_console_fallback_for_older_windows() {
             "echo own-output; chcp.com; cmd.exe /d /c 'echo 中文 😀'",
         ])
         .creation_flags(DETACHED_PROCESS)
-        .env("SILL_CONSOLE_FALLBACK", "1")
-        .env_remove("SHILL_CONSOLE_FALLBACK")
+        .env("SHILL_CONSOLE_FALLBACK", "1")
         .env_remove("SHILL_CONSOLE_CP")
-        .env_remove("SILL_CONSOLE_CP")
         .stdin(std::process::Stdio::null())
         .output()
-        .expect("run sill");
+        .expect("run shill");
     let text = String::from_utf8(out.stdout).expect("UTF-8 stdout");
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.first().copied(), Some("own-output"), "{text:?}");
@@ -372,7 +368,7 @@ fn detached_console_fallback_for_older_windows() {
 #[cfg(windows)]
 fn background_job_does_not_hold_the_harness_pipe() {
     use std::io::Read as _;
-    let dir = std::env::temp_dir().join(format!("sill-pipe-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shill-pipe-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let t0 = std::time::Instant::now();
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_bash"))
@@ -386,7 +382,7 @@ fn background_job_does_not_hold_the_harness_pipe() {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .expect("run sill");
+        .expect("run shill");
     let mut out = String::new();
     child
         .stdout

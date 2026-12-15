@@ -1,4 +1,4 @@
-/* Linked into sill's GNU tools for Windows (scripts/build-gnu-tools.sh).
+/* Linked into shill's GNU tools for Windows (scripts/build-gnu-tools.sh).
  *
  * - No C-runtime wildcard expansion: the shell has already globbed, and mingw's
  *   expansion would turn a quoted '*.txt' into file names.
@@ -17,7 +17,7 @@ int _dowildcard = 0;
 #undef _fmode
 int _fmode = _O_BINARY;
 
-__attribute__((constructor)) static void sill_binary_mode(void)
+__attribute__((constructor)) static void shill_binary_mode(void)
 {
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
@@ -26,8 +26,8 @@ __attribute__((constructor)) static void sill_binary_mode(void)
 
 /* Arguments in a file. A Windows command line holds at most 32,767 characters, so
  * `grep -l x data/*` over a few thousand files couldn't start (Linux allows ~2 MB). When
- * the command line would be too long, sill (brush-core push_args) runs the tool as
- * `TOOL --sill-args-file FILE`, with the arguments NUL-separated in FILE (UTF-8, the
+ * the command line would be too long, shill (brush-core push_args) runs the tool as
+ * `TOOL --shill-args-file FILE`, with the arguments NUL-separated in FILE (UTF-8, the
  * tools' code page through utf8.manifest). Linked with -Wl,--wrap=main, so the C
  * runtime's call to main lands here first. */
 #include <string.h>
@@ -36,7 +36,7 @@ extern int __real_main(int argc, char **argv, char **envp);
 
 int __wrap_main(int argc, char **argv, char **envp)
 {
-    if (argc == 3 && strcmp(argv[1], "--sill-args-file") == 0) {
+    if (argc == 3 && strcmp(argv[1], "--shill-args-file") == 0) {
         FILE *f = fopen(argv[2], "rb");
         if (f) {
             fseek(f, 0, SEEK_END);

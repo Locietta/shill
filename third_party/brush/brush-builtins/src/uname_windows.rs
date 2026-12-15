@@ -85,7 +85,7 @@ fn fields(version: &str, host: &str) -> [String; 8] {
         format!("MINGW64_NT-{major_minor}-{build}"),
         host.to_owned(),
         version.to_owned(),
-        "sill".to_owned(),
+        "shill".to_owned(),
         machine.to_owned(),
         "unknown".to_owned(),
         "unknown".to_owned(),

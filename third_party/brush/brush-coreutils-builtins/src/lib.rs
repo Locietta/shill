@@ -66,10 +66,9 @@ fn prepare_uutil_runtime(util_crate_name: &str) {
     uucore::panic::preserve_inherited_sigpipe();
     uucore::panic::mute_sigpipe_panic();
     let localization_name = uucore::get_canonical_util_name(util_crate_name);
-    if let Err(err) = uucore::locale::setup_localization(localization_name) {
-        eprintln!("brush: could not initialize localization for '{localization_name}': {err}");
-        std::process::exit(99);
-    }
+    // shill: defer Fluent resource parsing & locale-dir probes until a message is actually
+    // formatted (errors / --help), avoiding per-command startup overhead on the happy path.
+    uucore::locale::setup_localization_lazy(localization_name);
 }
 
 /// Second half of the `uucore::bin!` body: flush stdout after `uumain`
@@ -115,6 +114,130 @@ macro_rules! register {
     };
 }
 
+/// shill: direct zero-allocation lookup for bundled coreutils dispatch.
+#[allow(clippy::too_many_lines)]
+#[must_use]
+pub fn lookup_bundled_command(name: &str) -> Option<fn(Vec<OsString>) -> i32> {
+    macro_rules! check {
+        ($feature:literal, $cmd:literal, $util_crate:ident) => {
+            #[cfg(feature = $feature)]
+            if name == $cmd {
+                fn adapter(args: Vec<OsString>) -> i32 {
+                    $crate::prepare_uutil_runtime(stringify!($util_crate));
+                    let code = $util_crate::uumain(args.into_iter());
+                    $crate::finalize_uutil_runtime();
+                    code
+                }
+                return Some(adapter);
+            }
+        };
+    }
+
+    #[cfg(windows)]
+    if name == "more" {
+        return None;
+    }
+
+    #[cfg(feature = "findutils.find")]
+    if name == "find" {
+        fn find_adapter(args: Vec<OsString>) -> i32 {
+            let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let output = find_deps::SlashOutput::new();
+            let code = findutils::find::find_main(&args, &output);
+            output.flush();
+            finalize_uutil_runtime();
+            code
+        }
+        return Some(find_adapter);
+    }
+
+    check!("coreutils.arch", "arch", uu_arch);
+    check!("coreutils.base32", "base32", uu_base32);
+    check!("coreutils.base64", "base64", uu_base64);
+    check!("coreutils.basename", "basename", uu_basename);
+    check!("coreutils.basenc", "basenc", uu_basenc);
+    check!("coreutils.cat", "cat", uu_cat);
+    check!("coreutils.cksum", "cksum", uu_cksum);
+    check!("coreutils.b2sum", "b2sum", uu_b2sum);
+    check!("coreutils.md5sum", "md5sum", uu_md5sum);
+    check!("coreutils.sha1sum", "sha1sum", uu_sha1sum);
+    check!("coreutils.sha224sum", "sha224sum", uu_sha224sum);
+    check!("coreutils.sha256sum", "sha256sum", uu_sha256sum);
+    check!("coreutils.sha384sum", "sha384sum", uu_sha384sum);
+    check!("coreutils.sha512sum", "sha512sum", uu_sha512sum);
+    check!("coreutils.comm", "comm", uu_comm);
+    check!("coreutils.cp", "cp", uu_cp);
+    check!("coreutils.csplit", "csplit", uu_csplit);
+    check!("coreutils.cut", "cut", uu_cut);
+    check!("coreutils.date", "date", uu_date);
+    check!("coreutils.dd", "dd", uu_dd);
+    check!("coreutils.df", "df", uu_df);
+    check!("coreutils.dir", "dir", uu_dir);
+    check!("coreutils.dircolors", "dircolors", uu_dircolors);
+    check!("coreutils.dirname", "dirname", uu_dirname);
+    check!("coreutils.du", "du", uu_du);
+    check!("coreutils.echo", "echo", uu_echo);
+    check!("coreutils.env", "env", uu_env);
+    check!("coreutils.expand", "expand", uu_expand);
+    check!("coreutils.expr", "expr", uu_expr);
+    check!("coreutils.factor", "factor", uu_factor);
+    check!("coreutils.false", "false", uu_false);
+    check!("coreutils.fmt", "fmt", uu_fmt);
+    check!("coreutils.fold", "fold", uu_fold);
+    check!("coreutils.head", "head", uu_head);
+    check!("coreutils.hostname", "hostname", uu_hostname);
+    check!("coreutils.join", "join", uu_join);
+    check!("coreutils.link", "link", uu_link);
+    check!("coreutils.ln", "ln", uu_ln);
+    check!("coreutils.ls", "ls", uu_ls);
+    check!("coreutils.mkdir", "mkdir", uu_mkdir);
+    check!("coreutils.mktemp", "mktemp", uu_mktemp);
+    check!("coreutils.more", "more", uu_more);
+    check!("coreutils.mv", "mv", uu_mv);
+    check!("coreutils.nl", "nl", uu_nl);
+    check!("coreutils.nproc", "nproc", uu_nproc);
+    check!("coreutils.numfmt", "numfmt", uu_numfmt);
+    check!("coreutils.od", "od", uu_od);
+    check!("coreutils.paste", "paste", uu_paste);
+    check!("coreutils.pr", "pr", uu_pr);
+    check!("coreutils.printenv", "printenv", uu_printenv);
+    check!("coreutils.printf", "printf", uu_printf);
+    check!("coreutils.ptx", "ptx", uu_ptx);
+    check!("coreutils.pwd", "pwd", uu_pwd);
+    check!("coreutils.readlink", "readlink", uu_readlink);
+    check!("coreutils.realpath", "realpath", uu_realpath);
+    check!("coreutils.rm", "rm", uu_rm);
+    check!("coreutils.rmdir", "rmdir", uu_rmdir);
+    check!("coreutils.seq", "seq", uu_seq);
+    check!("coreutils.shred", "shred", uu_shred);
+    check!("coreutils.shuf", "shuf", uu_shuf);
+    check!("coreutils.sleep", "sleep", uu_sleep);
+    check!("coreutils.sort", "sort", uu_sort);
+    check!("coreutils.split", "split", uu_split);
+    check!("coreutils.sum", "sum", uu_sum);
+    check!("coreutils.sync", "sync", uu_sync);
+    check!("coreutils.tac", "tac", uu_tac);
+    check!("coreutils.tail", "tail", uu_tail);
+    check!("coreutils.tee", "tee", uu_tee);
+    check!("coreutils.test", "test", uu_test);
+    check!("coreutils.touch", "touch", uu_touch);
+    check!("coreutils.tr", "tr", uu_tr);
+    check!("coreutils.true", "true", uu_true);
+    check!("coreutils.truncate", "truncate", uu_truncate);
+    check!("coreutils.tsort", "tsort", uu_tsort);
+    check!("coreutils.uname", "uname", uu_uname);
+    check!("coreutils.unexpand", "unexpand", uu_unexpand);
+    check!("coreutils.uniq", "uniq", uu_uniq);
+    check!("coreutils.unlink", "unlink", uu_unlink);
+    check!("coreutils.vdir", "vdir", uu_vdir);
+    check!("coreutils.wc", "wc", uu_wc);
+    check!("coreutils.whoami", "whoami", uu_whoami);
+    check!("coreutils.yes", "yes", uu_yes);
+
+    None
+}
+
 /// Returns the set of bundled coreutils commands enabled by feature flags.
 ///
 /// Keyed by utility name (e.g., `"cat"`); values are `uumain`-shaped entry
@@ -135,7 +258,9 @@ pub fn bundled_commands() -> HashMap<String, fn(Vec<OsString>) -> i32> {
         fn find_adapter(args: Vec<OsString>) -> i32 {
             let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            let code = findutils::find::find_main(&args, &find_deps::SlashOutput::new());
+            let output = find_deps::SlashOutput::new();
+            let code = findutils::find::find_main(&args, &output);
+            output.flush();
             finalize_uutil_runtime();
             code
         }
@@ -239,6 +364,8 @@ mod find_deps {
     use std::io::Write;
 
     pub(crate) struct SlashOutput {
+        // shill: reuse a scratch buffer when replacing `\` with `/` without buffering
+        // across `-printf ... -exec` boundaries (which must preserve output interleaving).
         output: RefCell<SlashWriter<std::io::Stdout>>,
         standard: findutils::find::StandardDependencies,
     }
@@ -246,9 +373,16 @@ mod find_deps {
     impl SlashOutput {
         pub(crate) fn new() -> Self {
             Self {
-                output: RefCell::new(SlashWriter(std::io::stdout())),
+                output: RefCell::new(SlashWriter {
+                    inner: std::io::stdout(),
+                    scratch: Vec::new(),
+                }),
                 standard: findutils::find::StandardDependencies::new(),
             }
+        }
+
+        pub(crate) fn flush(&self) {
+            let _ = self.output.borrow_mut().flush();
         }
     }
 
@@ -266,22 +400,27 @@ mod find_deps {
         }
     }
 
-    struct SlashWriter<W: Write>(W);
+    struct SlashWriter<W: Write> {
+        inner: W,
+        scratch: Vec<u8>,
+    }
 
     impl<W: Write> Write for SlashWriter<W> {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             if cfg!(windows) && buf.contains(&b'\\') {
-                let converted: Vec<u8> =
-                    buf.iter().map(|&b| if b == b'\\' { b'/' } else { b }).collect();
-                self.0.write_all(&converted)?;
+                self.scratch.clear();
+                self.scratch.reserve(buf.len());
+                self.scratch
+                    .extend(buf.iter().map(|&b| if b == b'\\' { b'/' } else { b }));
+                self.inner.write_all(&self.scratch)?;
                 Ok(buf.len())
             } else {
-                self.0.write(buf)
+                self.inner.write(buf)
             }
         }
 
         fn flush(&mut self) -> std::io::Result<()> {
-            self.0.flush()
+            self.inner.flush()
         }
     }
 }

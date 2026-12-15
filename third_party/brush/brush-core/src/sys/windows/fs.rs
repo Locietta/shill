@@ -59,20 +59,23 @@ fn is_executable_file(path: &Path) -> bool {
 /// unchanged (no allocation). Otherwise, each `PATHEXT` extension is appended
 /// in turn and the first existing file is returned.
 pub fn resolve_executable(path: PathBuf) -> Option<PathBuf> {
-    if is_executable_file(&path) {
+    if is_executable_file(&path) && !is_store_installer_stub(&path) {
         return Some(path);
     }
-    // Try appending each PATHEXT extension.
+    // shill: reuse a single OsString buffer across PATHEXT probes and skip Store stubs
+    // with `continue` instead of aborting earlier extensions in the same directory.
+    let mut buf = std::ffi::OsString::with_capacity(path.as_os_str().len() + 8);
     for ext in PATHEXT_EXTENSIONS.iter() {
-        let mut name = path.as_os_str().to_owned();
-        name.push(ext);
-        let candidate = PathBuf::from(name);
+        buf.clear();
+        buf.push(path.as_os_str());
+        buf.push(ext);
+        let candidate = Path::new(&buf);
         if candidate.is_file() {
             // sill: not the Store's stand-in for an uninstalled Python.
-            if is_store_installer_stub(&candidate) {
-                return None;
+            if is_store_installer_stub(candidate) {
+                continue;
             }
-            return Some(candidate);
+            return Some(PathBuf::from(buf));
         }
     }
     // sill: a `#!` script (`./build.sh`, `gradlew`) is a command too; see sys::shebang.
@@ -208,7 +211,7 @@ impl crate::sys::fs::PathExt for Path {
 
     fn exists_and_is_char_device(&self) -> bool {
         // sill: the null device, which the shell opens as NUL (`try_open_special_file`).
-        self.ends_with("dev/null") && self.is_absolute()
+        is_dev_null_path(self)
     }
 
     fn exists_and_is_fifo(&self) -> bool {
@@ -331,9 +334,32 @@ pub fn open_null_file() -> Result<std::fs::File, error::Error> {
     Ok(f)
 }
 
+/// shill: matches only root-level `/dev/null`, `\dev\null`, or `<DRIVE>:/dev/null`,
+/// never nested project paths like `C:/repo/dev/null`.
+fn is_dev_null_path(path: &Path) -> bool {
+    let mut comps = path.components();
+    match comps.next() {
+        Some(std::path::Component::Prefix(_)) => {
+            if !matches!(comps.next(), Some(std::path::Component::RootDir)) {
+                return false;
+            }
+        }
+        Some(std::path::Component::RootDir) => {}
+        _ => return false,
+    }
+    matches!(
+        (comps.next(), comps.next(), comps.next()),
+        (
+            Some(std::path::Component::Normal(dev)),
+            Some(std::path::Component::Normal(null)),
+            None
+        ) if dev.eq_ignore_ascii_case("dev") && null.eq_ignore_ascii_case("null")
+    )
+}
+
 /// Gives the platform an opportunity to handle a special file path (e.g. `/dev/null`).
 pub fn try_open_special_file(path: &Path) -> Option<Result<std::fs::File, std::io::Error>> {
-    if path.ends_with("dev/null") && path.is_absolute() {
+    if is_dev_null_path(path) {
         Some(open_null_file().map_err(std::io::Error::other))
     } else {
         None
@@ -381,14 +407,37 @@ pub fn long_path(path: &str) -> String {
         return path.to_owned();
     }
     let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
-    let mut buf = vec![0u16; 32768];
+    // shill: stack-allocate 512 UTF-16 units before falling back to heap (avoids 64 KiB alloc).
+    let mut stack_buf = [0u16; 512];
     // SAFETY: both buffers are valid; the output's size is passed.
-    let n = unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), u32::try_from(buf.len()).unwrap_or(0)) };
+    let n = unsafe {
+        GetLongPathNameW(
+            wide.as_ptr(),
+            stack_buf.as_mut_ptr(),
+            u32::try_from(stack_buf.len()).unwrap_or(0),
+        )
+    };
     let n = usize::try_from(n).unwrap_or(0);
-    if n == 0 || n >= buf.len() {
+    if n == 0 {
         return path.to_owned();
     }
-    String::from_utf16_lossy(&buf[..n])
+    if n < stack_buf.len() {
+        return String::from_utf16_lossy(&stack_buf[..n]);
+    }
+    let mut heap_buf = vec![0u16; n];
+    // SAFETY: `heap_buf` has the required length returned by the first call.
+    let m = unsafe {
+        GetLongPathNameW(
+            wide.as_ptr(),
+            heap_buf.as_mut_ptr(),
+            u32::try_from(heap_buf.len()).unwrap_or(0),
+        )
+    };
+    let m = usize::try_from(m).unwrap_or(0);
+    if m == 0 || m >= heap_buf.len() {
+        return path.to_owned();
+    }
+    String::from_utf16_lossy(&heap_buf[..m])
 }
 
 /// sill: renders a path the way the shell shows it: no verbatim prefix (`\\?\`, which

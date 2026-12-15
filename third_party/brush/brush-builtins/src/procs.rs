@@ -99,7 +99,7 @@ fn parse_ps(args: &[String]) -> Result<PsQuery, String> {
             }
             _ => {
                 return Err(format!(
-                    "{a}: not supported on Windows (sill's ps supports -e, -f, aux, -p PID and -o pid,ppid,user,comm,args)"
+                    "{a}: not supported on Windows (shill's ps supports -e, -f, aux, -p PID and -o pid,ppid,user,comm,args)"
                 ));
             }
         }
@@ -294,7 +294,7 @@ fn parse_match(cmd: &str, args: &[String]) -> Result<MatchQuery, String> {
             }
             _ => {
                 return Err(format!(
-                    "{a}: not supported on Windows (sill's {cmd} supports -f, -x, -i, -l, -a, -c, -n, -o and -SIGNAL)"
+                    "{a}: not supported on Windows (shill's {cmd} supports -f, -x, -i, -l, -a, -c, -n, -o and -SIGNAL)"
                 ));
             }
         }

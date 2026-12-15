@@ -255,15 +255,9 @@ impl Execute for ast::CompoundList {
                 // sill: the job runs as a task that starts its process a moment later; wait
                 // (briefly) for it to report one, so `$!` names it right away, as after a
                 // fork in bash. A job that starts none (only builtins) settles at its end.
-                for _ in 0..125 {
-                    if !shell
-                        .jobs()
-                        .current_job()
-                        .is_some_and(jobs::Job::awaiting_reported_pid)
-                    {
-                        break;
-                    }
-                    sys::tasks::sleep(std::time::Duration::from_millis(2)).await;
+                // shill: event-driven Notify wait instead of 2 ms polling loop.
+                if let Some(slot) = shell.jobs().current_job().and_then(jobs::Job::reported_pid_slot) {
+                    slot.wait_settled(std::time::Duration::from_millis(250)).await;
                 }
                 let Some(job) = shell.jobs().current_job() else {
                     continue;
@@ -311,7 +305,7 @@ fn spawn_async_ao_list_in_task<'a, SE: extensions::ShellExtensions>(
 
     // sill: the job's `$!` is the first native process its shell starts (see
     // `Shell::async_pid_sink`); if it finishes without starting one, there's none.
-    let pid_slot = std::sync::Arc::new(std::sync::OnceLock::new());
+    let pid_slot = std::sync::Arc::new(jobs::ReportedPidSlot::new());
     cloned_shell.async_pid_sink = Some(pid_slot.clone());
     // sill: the job's programs run in one job that outlives the shell (see `sys::job`).
     cloned_shell.background_job = sys::job::new_background();
@@ -322,7 +316,7 @@ fn spawn_async_ao_list_in_task<'a, SE: extensions::ShellExtensions>(
         let result = cloned_ao_list
             .execute(&mut cloned_shell, &cloned_params)
             .await;
-        let _ = task_pid_slot.set(None);
+        task_pid_slot.set_if_unset(None, || {});
         Ok(cloned_shell.end_subshell(result, || cloned_params.try_stderr(&cloned_shell)))
     });
 
@@ -799,14 +793,15 @@ impl Execute for ast::CoprocessCommand {
         let (stdin_reader, stdin_writer) = sys::pipes::pipe()?;
         let (stdout_reader, stdout_writer) = sys::pipes::pipe()?;
 
+        // shill: clone the child shell BEFORE adding the parent-side pipe fds so the
+        // coprocess doesn't retain its own stdin writer / stdout reader and deadlock EOF.
+        let mut child_shell = shell.clone();
+        child_shell.options_mut().interactive = false;
+
         // Allocate new fds in the (parent) shell for the read end of the coprocess's stdout
         // and the write end of the coprocess's stdin.
         let stdout_fd = shell.open_files_mut().add(stdout_reader.into())?;
         let stdin_fd = shell.open_files_mut().add(stdin_writer.into())?;
-
-        // Crete a subshell that the coprocess will own and run in.
-        let mut child_shell = shell.clone();
-        child_shell.options_mut().interactive = false;
 
         // Setup redirection for the coprocess's shell's stdin/stdout.
         let mut child_params = params.clone();
@@ -1913,7 +1908,7 @@ pub(crate) async fn setup_redirect(
                             error::ErrorKind::RedirectionFailure(
                                 expanded_file_path.to_string_lossy().to_string(),
                                 // sill: POSIX wording for Windows errors.
-                                sill_errno::message(&err),
+                                shill_errno::message(&err),
                             )
                         })?;
 
@@ -2082,7 +2077,7 @@ fn setup_redirect_output_and_error_to(
         .map_err(|err| {
             error::ErrorKind::RedirectionFailure(
                 abs_file_path.to_string_lossy().to_string(),
-                sill_errno::message(&err),
+                shill_errno::message(&err),
             )
         })?;
 

@@ -2,7 +2,7 @@
 //!
 //! On Unix the argument is `/dev/fd/N`, a descriptor the child inherits. A Windows program
 //! inherits no descriptor beyond the standard three and has no `/dev/fd`, so the argument
-//! is instead a named pipe, `\\.\pipe\sill-psub-<pid>-<n>`, which any program can open like
+//! is instead a named pipe, `\\.\pipe\shill-psub-<pid>-<n>`, which any program can open like
 //! a file (GNU diff, cmp, Python, Rust). A thread copies between it and the substituted
 //! command, so the data streams as in bash.
 //!
@@ -11,7 +11,7 @@
 
 use std::io::{Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -32,12 +32,45 @@ use crate::openfiles::OpenFile;
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
+/// shill: tracks active named-pipe substitutions that have not yet connected so persistent
+/// MCP workers can cancel unused substitutions (e.g. `true <(:)`) after a command ends
+/// instead of leaking listener threads and pipe handles.
+static UNCONNECTED: Mutex<Vec<Arc<Pipe>>> = Mutex::new(Vec::new());
+
 /// How long a connection must stay open, before any data moves, to count as the program's
 /// real open rather than a look at the path (see `serve`).
-const PROBE_GRACE: Duration = Duration::from_millis(20);
+/// shill: allow for preempted metadata probes, yielding only for the first 2 ms
+/// so quick probes avoid a timer tick and longer waits don't spin.
+const PROBE_GRACE: Duration = Duration::from_millis(8);
+const PROBE_YIELD: Duration = Duration::from_millis(2);
 
 /// How long to wait, after a look at the path, for the program to open it for real.
 const REOPEN_WAIT: Duration = Duration::from_secs(5);
+
+/// shill: cancels any process-substitution listeners that were never opened by a command,
+/// releasing their threads and pipe handles when a persistent worker command completes.
+pub(crate) fn cancel_unconnected_pipes() {
+    let pending: Vec<Arc<Pipe>> = {
+        let mut guard = UNCONNECTED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut to_cancel = Vec::new();
+        guard.retain(|p| {
+            if p.done.load(Ordering::SeqCst) {
+                false
+            } else if !p.connected.load(Ordering::SeqCst) {
+                to_cancel.push(Arc::clone(p));
+                false
+            } else {
+                false
+            }
+        });
+        to_cancel
+    };
+    for pipe in pending {
+        end_listeners(&pipe);
+    }
+}
 
 /// Serves `file` (the substituted command's end of its pipe) as a named pipe and returns
 /// the pipe's path, to pass as the argument.
@@ -46,10 +79,15 @@ pub(crate) fn named_pipe_for(file: OpenFile) -> std::io::Result<String> {
         return Err(std::io::ErrorKind::Unsupported.into());
     }
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let name = format!(r"\\.\pipe\sill-psub-{}-{n}", std::process::id());
+    let name = format!(r"\\.\pipe\shill-psub-{}-{n}", std::process::id());
     let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     let (tx, rx) = mpsc::channel();
-    let pipe = Arc::new(Pipe { wide, waiting: AtomicUsize::new(0), done: AtomicBool::new(false) });
+    let pipe = Arc::new(Pipe {
+        wide,
+        waiting: AtomicUsize::new(0),
+        connected: AtomicBool::new(false),
+        done: AtomicBool::new(false),
+    });
     // Instances wait from the start, and each starts the next as a program connects to it;
     // see `serve`.
     let first = instance(&pipe.wide, true)?;
@@ -57,8 +95,15 @@ pub(crate) fn named_pipe_for(file: OpenFile) -> std::io::Result<String> {
     for _ in 1..LISTENERS {
         listen(instance(&pipe.wide, false)?, &pipe, &tx)?;
     }
+    {
+        let mut guard = UNCONNECTED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|p| !p.done.load(Ordering::SeqCst));
+        guard.push(Arc::clone(&pipe));
+    }
     std::thread::Builder::new()
-        .name("sill-psub".into())
+        .name("shill-psub".into())
         .spawn(move || serve(&pipe, &rx, file))?;
     Ok(name)
 }
@@ -94,6 +139,8 @@ struct Pipe {
     wide: Vec<u16>,
     /// Instances waiting for a program to connect.
     waiting: AtomicUsize,
+    /// shill: set once a real consumer connection has been accepted.
+    connected: AtomicBool,
     /// Set once the data has moved (or the wait is over): no more instances start.
     done: AtomicBool,
 }
@@ -107,7 +154,7 @@ const LISTENERS: usize = 3;
 fn listen(server: std::fs::File, pipe: &Arc<Pipe>, tx: &Sender<std::fs::File>) -> std::io::Result<()> {
     let (pipe, tx) = (Arc::clone(pipe), tx.clone());
     pipe.waiting.fetch_add(1, Ordering::SeqCst);
-    let spawned = std::thread::Builder::new().name("sill-psub-listen".into()).spawn({
+    let spawned = std::thread::Builder::new().name("shill-psub-listen".into()).spawn({
         let pipe = Arc::clone(&pipe);
         move || {
             // SAFETY: `server` is a valid pipe handle; no OVERLAPPED, so this blocks.
@@ -118,8 +165,10 @@ fn listen(server: std::fs::File, pipe: &Arc<Pipe>, tx: &Sender<std::fs::File>) -
             if !pipe.done.load(Ordering::SeqCst) {
                 let _ = instance(&pipe.wide, false).and_then(|next| listen(next, &pipe, &tx));
             }
+            // shill: decrement `waiting` AFTER potentially incrementing it for `next`, so
+            // `end_listeners` never observes `waiting == 0` while a new listener is spawning.
             pipe.waiting.fetch_sub(1, Ordering::SeqCst);
-            if connected {
+            if connected && !pipe.done.load(Ordering::SeqCst) {
                 let _ = tx.send(server);
             }
         }
@@ -151,10 +200,15 @@ fn closes_at_once(server: &std::fs::File) -> bool {
             // SAFETY: reads the calling thread's last error.
             return unsafe { GetLastError() } == ERROR_BROKEN_PIPE;
         }
-        if available > 0 || start.elapsed() >= PROBE_GRACE {
+        let elapsed = start.elapsed();
+        if available > 0 || elapsed >= PROBE_GRACE {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(1));
+        if elapsed < PROBE_YIELD {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
@@ -181,6 +235,7 @@ fn serve(pipe: &Pipe, rx: &Receiver<std::fs::File>, file: OpenFile) {
             looked = true;
             continue;
         }
+        pipe.connected.store(true, Ordering::SeqCst);
         break server;
     };
     end_listeners(pipe);

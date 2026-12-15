@@ -1,5 +1,5 @@
 [package]
-name = "sill-winargs"
+name = "shill-winargs"
 version = "0.1.0"
 description = "Encode an argv array into a Windows command line (CRT rules for .exe, cmd.exe rules for .bat/.cmd)"
 edition.workspace = true

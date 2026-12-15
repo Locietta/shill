@@ -66,21 +66,18 @@ impl CommandLineArgs {
 /// Main entry point for the `brush` shell.
 pub fn run() {
     //
-    // Install the bundled-command registry so it's available both for
-    // bundled dispatch (handled next) and for builtin shim registration
-    // during shell construction. With no bundled-providing features enabled
-    // the registry is empty and both code paths become no-ops.
-    //
-    bundled::install_default_providers();
-
-    //
-    // If we were invoked as `brush <DISPATCH_FLAG> <name> [args...]`, run the
-    // bundled command and exit before doing any shell setup. This is the
-    // hot path for in-binary coreutils invocations.
+    // shill: check bundled dispatch BEFORE allocating the full ~85-entry registry HashMap.
+    // `maybe_dispatch()` uses a zero-allocation static lookup on the hot path.
     //
     if let Some(code) = bundled::maybe_dispatch() {
         std::process::exit(code);
     }
+
+    //
+    // Install the bundled-command registry for builtin shim registration during shell
+    // construction. With no bundled-providing features enabled the registry is empty.
+    //
+    bundled::install_default_providers();
 
     //
     // Install panic handlers to clean up on panic.
@@ -119,8 +116,16 @@ pub fn run() {
     //
     // Run.
     //
+    // shill: for non-interactive `-c` / script invocations, cap worker threads to 2 instead
+    // of spawning `num_cpus` (16-32) OS threads on every short-lived process.
     #[cfg(any(unix, windows))]
-    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    let mut builder = {
+        let mut b = tokio::runtime::Builder::new_multi_thread();
+        if !parsed_args.is_interactive() && !parsed_args.will_read_commands_from_stdin() {
+            b.worker_threads(2);
+        }
+        b
+    };
     #[cfg(not(any(unix, windows)))]
     let mut builder = tokio::runtime::Builder::new_current_thread();
 
@@ -196,10 +201,19 @@ async fn run_async(
     ));
     drop(event_config);
 
+    let needs_ui_config =
+        args.is_interactive() || args.will_read_commands_from_stdin() || args.config_file.is_some();
+
     // Load configuration file.
-    let file_config = config::load_config(args.no_config, args.config_file.as_deref())
-        .into_config_or_log()
-        .map_err(|e| brush_interactive::ShellError::IoError(std::io::Error::other(e)))?;
+    // shill: skip probing `%APPDATA%\brush\config.toml` and double-parsing clap defaults
+    // for non-interactive `-c` / script invocations that never use interactive UI options.
+    let file_config = if needs_ui_config {
+        config::load_config(args.no_config, args.config_file.as_deref())
+            .into_config_or_log()
+            .map_err(|e| brush_interactive::ShellError::IoError(std::io::Error::other(e)))?
+    } else {
+        config::Config::default()
+    };
 
     // Instantiate an appropriately configured shell and wrap it in an `Arc`. Note that we do
     // *not* run any code in the shell yet. We'll delay loading profiles and such until after
@@ -214,7 +228,11 @@ async fn run_async(
 
     // Build UI options by merging config file with CLI args.
     #[allow(unused_variables, reason = "not used when no backend features enabled")]
-    let ui_options = file_config.to_ui_options(&args);
+    let ui_options = if needs_ui_config {
+        file_config.to_ui_options(&args)
+    } else {
+        brush_interactive::UIOptions::default()
+    };
 
     let result = match selected_backend {
         #[cfg(reedline_backend)]

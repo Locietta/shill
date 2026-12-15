@@ -69,7 +69,7 @@ pub struct Shell<SE: extensions::ShellExtensions = extensions::DefaultShellExten
     /// which becomes the job's `$!` (the job runs as a task in a cloned shell, so it has no
     /// process of its own). Inherited by subshells within the job.
     #[cfg_attr(feature = "serde", serde(skip, default))]
-    pub(crate) async_pid_sink: Option<std::sync::Arc<std::sync::OnceLock<Option<crate::sys::process::ProcessId>>>>,
+    pub(crate) async_pid_sink: Option<std::sync::Arc<jobs::ReportedPidSlot>>,
 
     /// sill: the job a background job's programs run in (see `sys::job`); `None` in the
     /// foreground, where each program gets a job of its own. Inherited by subshells.
@@ -254,6 +254,18 @@ impl<SE: extensions::ShellExtensions> Clone for Shell<SE> {
             shell_id: next_scope_id(),
             scope_ids: Vec::new(),
         }
+    }
+}
+
+impl<SE: extensions::ShellExtensions> Shell<SE> {
+    /// shill: clones this shell as a fresh top-level shell (`depth == 0`) rather than a
+    /// subshell (`depth + 1`), used by `brush_shell::mcp_worker` so top-level `exec` and
+    /// `BASH_SUBSHELL` match a fresh process while keeping O(1) builtin-registry sharing.
+    #[must_use]
+    pub fn clone_top_level(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.depth = 0;
+        cloned
     }
 }
 

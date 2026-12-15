@@ -1,6 +1,6 @@
 [package]
 name = "shill"
-version = "0.7.1"
+version = "0.8.0"
 description = "Agent-first Bash runtime for native Windows (drop-in bash.exe, fork of sill)"
 edition.workspace = true
 rust-version.workspace = true
@@ -21,17 +21,19 @@ path = "src/bin/bash.rs"
 brush-shell = { path = "../../third_party/brush/brush-shell", default-features = false, features = ["basic", "minimal", "experimental-bundled-coreutils"] }
 # Job Objects for the MCP server's commands (src/mcp.rs `tree`).
 brush-core = { path = "../../third_party/brush/brush-core" }
-# `bash.exe mcp`: the MCP server (src/mcp.rs).
-rmcp = { version = "3.7", default-features = false, features = ["server", "macros", "transport-io"] }
+# `bash.exe --mcp`: the MCP server (src/mcp.rs).
+# Requires >= 3.14 so pre-request client notifications (e.g. notifications/roots/list_changed
+# sent by MCP 2026-07-28 clients between `server/discover` and `tools/list`) do not abort startup.
+rmcp = { version = "3.14", default-features = false, features = ["server", "macros", "transport-io"] }
 schemars = "1"
 serde = { workspace = true }
 # Arguments a tool doesn't take (src/mcp.rs `unknown_arguments`).
 serde_json = { workspace = true }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "sync"] }
+tokio = { version = "1", features = ["io-util", "rt-multi-thread", "macros", "process", "time", "sync"] }
 
 [target.'cfg(windows)'.dependencies]
-# The invisible console (src/lib.rs `console`); same version as brush-core's.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
+# The invisible console (src/lib.rs `console`) and event-driven hooks (src/hooks.rs); same version as brush-core's.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_Threading"] }
 
 [lints]
 workspace = true

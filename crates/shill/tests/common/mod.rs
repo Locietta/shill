@@ -1,4 +1,4 @@
-//! Shared helpers: run the real `sill` binary with a timeout, so a hang fails the test.
+//! Shared helpers: run the real `shill` binary with a timeout, so a hang fails the test.
 #![allow(dead_code, reason = "each test file uses a different subset")]
 
 use std::io::Read as _;
@@ -17,12 +17,12 @@ pub struct Run {
 /// through a file, as a harness would have to.
 const MAX_DASH_C: usize = 30_000;
 
-pub fn sill(script: &str) -> Run {
+pub fn shill(script: &str) -> Run {
     if script.len() <= MAX_DASH_C {
         return run(&["--norc", "--noprofile", "-c", script], None);
     }
     let path = std::env::temp_dir().join(format!(
-        "sill-test-{}-{:x}.sh",
+        "shill-test-{}-{:x}.sh",
         std::process::id(),
         script.len()
     ));
@@ -39,7 +39,7 @@ pub fn sill(script: &str) -> Run {
     r
 }
 
-/// Runs `sill` with exactly `args` (as a harness would), optionally in `cwd`.
+/// Runs `shill` with exactly `args` (as a harness would), optionally in `cwd`.
 pub fn run(args: &[&str], cwd: Option<&std::path::Path>) -> Run {
     run_within(args, cwd, TIMEOUT)
 }
@@ -57,7 +57,7 @@ pub fn run_within(args: &[&str], cwd: Option<&std::path::Path>, timeout: Duratio
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn sill");
+        .expect("spawn shill");
     let mut out = child.stdout.take().unwrap();
     let mut err = child.stderr.take().unwrap();
     let out_t = std::thread::spawn(move || {
@@ -78,7 +78,7 @@ pub fn run_within(args: &[&str], cwd: Option<&std::path::Path>, timeout: Duratio
         if start.elapsed() > timeout {
             let _ = child.kill();
             panic!(
-                "sill timed out after {timeout:?} running: {}",
+                "shill timed out after {timeout:?} running: {}",
                 &script[..script.len().min(200)]
             );
         }
@@ -92,7 +92,7 @@ pub fn run_within(args: &[&str], cwd: Option<&std::path::Path>, timeout: Duratio
 }
 
 pub fn stdout_of(script: &str) -> String {
-    let r = sill(script);
+    let r = shill(script);
     assert_eq!(r.code, Some(0), "script failed; stderr: {}", r.stderr);
     r.stdout.trim_end_matches(['\r', '\n']).to_owned()
 }

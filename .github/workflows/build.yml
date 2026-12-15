@@ -1,6 +1,6 @@
 name: build
 
-# Builds sill for Windows and checks it: the bundled tools (cross-built on Linux), sill's
+# Builds shill for Windows and checks it: the bundled tools (cross-built on Linux), shill's
 # tests on windows-2025, the packaged zip, and the distribution checks on a PATH with only
 # Windows' own directories. A pushed tag vX.Y.Z also publishes the zip as that release,
 # with its CHANGELOG section as the notes.
@@ -63,7 +63,7 @@ jobs:
           cargo fmt --check
           cargo clippy --workspace --all-targets -- -D warnings
       - name: shill's tests
-        run: cargo test --release -p shill -p sill-winargs -p sill-errno
+        run: cargo test --release -p shill -p shill-winargs -p shill-errno
       - name: Unit tests of the Windows layer
         working-directory: third_party/brush
         run: cargo test --release -p brush-core -p brush-builtins --lib -- "sys::" "ulimit_windows" "apply_patch" "text::" "procs::"
@@ -109,7 +109,7 @@ jobs:
           # The shell under test: the packaged bash.exe, not the harness's default brush.
           BRUSH_PATH: ${{ github.workspace }}\dist\shill\bash.exe
           # The interpreter is measured, not busybox against GNU tools: the oracle's tools for both.
-          SILL_NO_TOOLS: "1"
+          SHILL_NO_TOOLS: "1"
           # The harness keeps a PATH directory only if it has a file named exactly `sh`.
           BRUSH_TEST_PATH_VAR: C:\Program Files\Git\usr\bin
         run: |

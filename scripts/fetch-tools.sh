@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fetches the prebuilt Windows tools sill bundles in tools\, pinned and checksummed:
+# Fetches the prebuilt Windows tools shill bundles in tools\, pinned and checksummed:
 #   rg.exe  ripgrep: agents reach for `rg` by habit (their own harnesses search with it)
 #   jq.exe  jq: agents parse JSON with it; Windows and Git for Windows have neither
 #

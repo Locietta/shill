@@ -4,13 +4,13 @@ Repository invariants for coding agents working in `shill` (fork of `sill` / `br
 
 ## Architecture & Naming
 
-- The Rust package in `crates/sill` is named `shill` (binaries: `shill.exe`, `bash.exe`). Sub-crates remain `sill-errno` and `sill-winargs`.
-- `third_party/brush`, `third_party/findutils`, `third_party/uucore`, and `third_party/uu_ls` are vendored forks. Mark any shill/sill-specific change there with a `// sill:` or `// shill:` comment so upstream diffs stay auditable.
+- The Rust package in `crates/shill` is named `shill` (binaries: `shill.exe`, `bash.exe`). Sub-crates are `shill-errno` (`crates/shill-errno`) and `shill-winargs` (`crates/shill-winargs`).
+- `third_party/brush`, `third_party/findutils`, `third_party/uucore`, and `third_party/uu_ls` are vendored forks. Mark any shill-specific change there with a `// shill:` (or legacy upstream `// sill:`) comment so upstream diffs stay auditable.
 - Whenever packaging layout or naming changes in `scripts/package-windows.ps1`, update `scripts/install-windows.ps1` and `.github/workflows/build.yml` in the same commit.
 
-## Environment Variables (`SHILL_*` / `SILL_*`)
+## Environment Variables (`SHILL_*`)
 
-- Never open-code `std::env::var_os("SHILL_X").or_else(|| std::env::var_os("SILL_X"))`. Always use `crate::util::env_var_os`, `env_var`, or `env_flag` so an empty `SHILL_*` falls back cleanly to legacy `SILL_*` and boolean flags share one truthiness rule.
+- Never open-code `std::env::var_os("SHILL_X")` with ad-hoc emptiness/boolean checks. Always use `crate::util::env_var_os`, `env_var`, or `env_flag` so empty values are ignored consistently and boolean flags share one truthiness rule.
 - If a setting is also read inside `third_party/brush` (such as `SHILL_NO_ENV_DEFAULTS` in `brush-core/src/sys/script_shell.rs`), update both sides and add a unit test.
 
 ## MCP Server & Hooks Invariants
@@ -28,7 +28,7 @@ Repository invariants for coding agents working in `shill` (fork of `sill` / `br
 ```bash
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test -p shill -p sill-winargs -p sill-errno
+cargo test -p shill -p shill-winargs -p shill-errno
 ```
 
 When touching `third_party/brush`, also run:

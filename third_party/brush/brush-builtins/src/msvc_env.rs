@@ -120,7 +120,7 @@ fn delta(before: &BTreeMap<String, String>, after: &BTreeMap<String, String>) ->
 
 /// The cache file format: `set NAME=value` and `prepend NAME=entry` lines.
 fn serialize(d: &Delta) -> String {
-    let mut s = String::from("# sill msvc-env cache v1\n");
+    let mut s = String::from("# shill msvc-env cache v1\n");
     for (k, v) in &d.set {
         let _ = writeln!(s, "set {k}={v}");
     }
@@ -134,7 +134,7 @@ fn serialize(d: &Delta) -> String {
 
 fn parse(s: &str) -> Option<Delta> {
     let mut lines = s.lines();
-    if lines.next()? != "# sill msvc-env cache v1" {
+    if lines.next()? != "# shill msvc-env cache v1" {
         return None;
     }
     let mut d = Delta::default();
@@ -404,7 +404,7 @@ mod win {
         let base = std::env::var_os("LOCALAPPDATA")?;
         Some(
             PathBuf::from(base)
-                .join(r"sill\msvc-env")
+                .join(r"shill\msvc-env")
                 .join(format!("{arch}-{:016x}.env", h.finish())),
         )
     }

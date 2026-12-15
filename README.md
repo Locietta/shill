@@ -13,7 +13,7 @@ An agent on Windows loses most of its failed commands at the boundary between th
 - **Background servers:** they hold the harness's output pipe until it times out.
 - **Missing tools:** `make`, `rg`, `ps`, `lsof` aren't there.
 
-sill takes each of these on directly, with a test for each.
+shill takes each of these on directly, with a test for each.
 
 ## Results
 
@@ -141,7 +141,7 @@ Session-mutating commands run one at a time; read-only inspection commands and `
 
 Each command runs in a fresh shill process, inside a Job Object it joins before it starts. So a crash or a hang can't take the server down, and a timeout or `bash_kill` ends every program the command started. Programs a command leaves running are named in the output and adopted as daemon background jobs (so build/credential helpers don't block `bash_wait` or stop hooks, while still remaining stoppable with `bash_kill` and ending with the session).
 
-The first command runs in the project the client names (its MCP roots), if it offers one. Otherwise it runs where the client started the server, or in your home folder when that's the client's own install folder (as Claude Desktop does). `SHILL_MCP_ROOT` (or legacy `SILL_MCP_ROOT`) sets it explicitly.
+The first command runs in the project the client names (its MCP roots), if it offers one. Otherwise it runs where the client started the server, or in your home folder when that's the client's own install folder (as Claude Desktop does). `SHILL_MCP_ROOT` sets it explicitly.
 
 Output is read as UTF-8; a line that isn't is read in the system's ANSI code page (GBK on Chinese Windows), which some programs write into a pipe whatever the console's is. Java does so since JDK 18, and loses what that code page can't hold (Chinese comes out as `??` on English Windows), so the server sets `JAVA_TOOL_OPTIONS=-Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8` for its commands, and leaves out the `Picked up JAVA_TOOL_OPTIONS` note each JVM prints for it. A value of your own (even an empty one) is kept.
 
@@ -149,9 +149,9 @@ Output is read as UTF-8; a line that isn't is read in the system's ANSI code pag
 
 **Running programs**
 - **Exact arguments:** command lines are encoded for each target, using the C runtime's rules for `.exe` and cmd.exe's rules for `.bat`/`.cmd`. `*` and `?` arrive as typed.
-- **Long argument lists:** sill's own tools and the bundled GNU tools accept any number of arguments, past Windows' 32,767-character limit, through an args file. Other programs that hit the limit fail with "Argument list too long" and a note on what to use instead.
-- **`#!` scripts** run through their interpreter: `./build.sh`, `./gradlew`, `#!/usr/bin/env python3`. `sh` is sill.
-- **`cmd /c '... >nul'`:** Claude Code rewrites `>nul` to `>/dev/null`; sill reads that back as `nul`.
+- **Long argument lists:** shill's own tools and the bundled GNU tools accept any number of arguments, past Windows' 32,767-character limit, through an args file. Other programs that hit the limit fail with "Argument list too long" and a note on what to use instead.
+- **`#!` scripts** run through their interpreter: `./build.sh`, `./gradlew`, `#!/usr/bin/env python3`. `sh` is shill.
+- **`cmd /c '... >nul'`:** Claude Code rewrites `>nul` to `>/dev/null`; shill reads that back as `nul`.
 - **`exec`** runs the program and exits with its status, so wrapper scripts work.
 - **`apply_patch`**, the file-editing command Codex's models are trained on, takes its patch from stdin or as an argument, and keeps each file's line endings.
 - **Background jobs** (`server > log 2>&1 &`) don't hold the harness's output pipe. `kill`, `pkill` and `killall` end whole process trees, but never the harness or the Windows session's processes.
@@ -166,12 +166,12 @@ Output is read as UTF-8; a line that isn't is read in the system's ANSI code pag
 - `trap ... EXIT INT TERM`, process substitution (`diff <(a) <(b)`), `read -t`, `ulimit`, `$OSTYPE=msys`.
 - `$EUID` is a regular user's, even when elevated, as in Git Bash.
 
-**Package managers:** npm, npx, yarn and pnpm run `package.json` scripts in sill, unless you've configured a script shell. Scripts that look written for cmd.exe get a one-line note.
+**Package managers:** npm, npx, yarn and pnpm run `package.json` scripts in shill, unless you've configured a script shell. Scripts that look written for cmd.exe get a one-line note.
 
 **Visual C++:** `msvc-env [arch]` loads Visual Studio's C/C++ environment into the shell, cached: about 55 ms against 2 s for `vcvars64.bat`.
 
 **Bundled tools (all native Windows programs):**
-- **Built into sill:** the coreutils (uutils) and `find` (uutils findutils, printing `/` paths, also for `-exec`).
+- **Built into shill:** the coreutils (uutils) and `find` (uutils findutils, printing `/` paths, also for `-exec`).
 - **GNU builds:** grep, sed, diffutils and make, with a UTF-8 code page, so any file name works (including names whose 8.3 short name is long in UTF-8, such as `文件 ü.txt`, which the C runtime's directory listing otherwise fails on).
 - **Others:** ripgrep, jq, and busybox-w32 for awk, xargs, patch, gzip and the rest.
 - **For Windows:** `ps`, `pgrep`, `pkill`, `killall`, `kill`, `lsof` (files and ports), `file`, `cygpath`, `nohup` and `setsid`.
@@ -186,8 +186,6 @@ A value you've already set is kept. All of these are visible with `env`.
 
 ### Settings
 
-All `SHILL_*` variables also accept their legacy `SILL_*` equivalents when the `SHILL_*` variable is unset or empty.
-
 | variable | effect |
 |---|---|
 | `SHILL_NO_ENV_DEFAULTS=1` | Turns the defaults above off, including package-manager script-shell injection and English for shill's own messages |
@@ -200,17 +198,17 @@ All `SHILL_*` variables also accept their legacy `SILL_*` equivalents when the `
 
 ## Known limits
 
-- **`/tmp` is `\tmp` on the current drive**, as Windows and Claude Code's own file tools read `/tmp/x`. sill creates the folder when it's missing. Mind three things:
+- **`/tmp` is `\tmp` on the current drive**, as Windows and Claude Code's own file tools read `/tmp/x`. shill creates the folder when it's missing. Mind three things:
   - It's a different folder on each drive: what was written to `/tmp` while working on `D:` isn't there from `C:`.
   - It's created at the drive's root and inherits that folder's permissions: on a machine several people use, the others can typically change files in it, as in a `/tmp` without the sticky bit.
   - Use `$TMPDIR` (your user's temporary folder) for anything private.
 - **Windows has no signals.** Traps for INT and TERM are accepted and listed, but only `EXIT`, `ERR`, `DEBUG` and `RETURN` run (in subshells and functions as in bash). `kill` ends processes.
 - **Unsupported:** `coproc`, stopped jobs (`fg` after Ctrl+Z), passing descriptors above 2 to a program, `exec -a`, and `cp <(cmd) file`.
 - **Programs a finished command leaves running keep running** (`start`, an editor, a build daemon), as from a terminal. A command killed before it finishes, by a harness's timeout for one, takes everything it started with it. Through the MCP server, such leftovers become a background job of the session and end with it.
-- **Java writes its console output in the ANSI code page** when it goes to a pipe (JDK 18 and later), so through `bash.exe -c` non-ASCII text from Java arrives garbled (GBK on Chinese Windows) or as `??` (characters the code page can't hold). sill doesn't change Java's settings there, since the fix makes every JVM print a note on stderr, which breaks scripts that read `java -version 2>&1`. To get UTF-8, set `JAVA_TOOL_OPTIONS=-Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8` in your environment. The MCP server does this for you.
+- **Java writes its console output in the ANSI code page** when it goes to a pipe (JDK 18 and later), so through `bash.exe -c` non-ASCII text from Java arrives garbled (GBK on Chinese Windows) or as `??` (characters the code page can't hold). shill doesn't change Java's settings there, since the fix makes every JVM print a note on stderr, which breaks scripts that read `java -version 2>&1`. To get UTF-8, set `JAVA_TOOL_OPTIONS=-Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8` in your environment. The MCP server does this for you.
 - **Process substitution** passes a named pipe (`\\.\pipe\...`), which programs open like a file.
-- **Elevation:** when sill runs elevated, network drives mapped in your normal session aren't visible to it, as for any elevated program.
-- **No `sudo`, `apt` or `systemctl`:** sill doesn't emulate Linux administration. These commands fail with a note naming the Windows way.
+- **Elevation:** when shill runs elevated, network drives mapped in your normal session aren't visible to it, as for any elevated program.
+- **No `sudo`, `apt` or `systemctl`:** shill doesn't emulate Linux administration. These commands fail with a note naming the Windows way.
 
 ## Build from source
 
@@ -229,11 +227,11 @@ This gives `target\release\bash.exe` and `target\release\shill.exe`. The bundled
 
 | path | what |
 |---|---|
-| `crates/sill` | The `shill` package (`bash.exe` and `shill.exe`), console and environment setup, MCP server (`src/mcp.rs`), lifecycle hooks (`src/hooks.rs`), and integration tests |
-| `crates/sill-winargs` | argv to Windows command line, checked against `spec/argv-test-vectors.json` |
-| `crates/sill-errno` | POSIX wording for Windows error codes |
-| `third_party/brush` | The Bash interpreter, vendored; sill/shill's changes are marked `sill:` |
-| `third_party/findutils`, `third_party/uucore`, `third_party/uu_ls` | uutils crates, vendored for small changes, marked `sill:` |
+| `crates/shill` | The `shill` package (`bash.exe` and `shill.exe`), console and environment setup, MCP server (`src/mcp.rs`), lifecycle hooks (`src/hooks.rs`), and integration tests |
+| `crates/shill-winargs` | argv to Windows command line, checked against `spec/argv-test-vectors.json` |
+| `crates/shill-errno` | POSIX wording for Windows error codes |
+| `third_party/brush` | The Bash interpreter, vendored; shill/sill changes are marked `shill:` / `sill:` |
+| `third_party/findutils`, `third_party/uucore`, `third_party/uu_ls` | uutils crates, vendored for small changes, marked `shill:` / `sill:` |
 | `third_party/gnu-tools`, `third_party/busybox-w32` | What the GNU and busybox builds add: a UTF-8 manifest, the args-file shim, a sed patch |
 | `scripts/` | Building the tools, packaging, installing, and checking the distribution |
 

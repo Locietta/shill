@@ -14,6 +14,8 @@ pub const fn posix_message(code: i32) -> Option<&'static str> {
         // ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_INVALID_NAME, ERROR_INVALID_DRIVE,
         // ERROR_BAD_NETPATH, ERROR_BAD_NET_NAME, ERROR_BAD_PATHNAME
         2 | 3 | 15 | 53 | 67 | 123 | 161 => "No such file or directory",
+        // ERROR_TOO_MANY_OPEN_FILES (EMFILE)
+        4 => "Too many open files",
         // ERROR_ACCESS_DENIED, ERROR_CANT_ACCESS_FILE
         5 | 1920 => "Permission denied",
         // ERROR_INVALID_HANDLE
@@ -75,6 +77,7 @@ mod tests {
     #[test]
     fn common_codes() {
         assert_eq!(posix_message(2), Some("No such file or directory"));
+        assert_eq!(posix_message(4), Some("Too many open files"));
         assert_eq!(posix_message(5), Some("Permission denied"));
         assert_eq!(posix_message(145), Some("Directory not empty"));
         assert_eq!(posix_message(99_999), None);

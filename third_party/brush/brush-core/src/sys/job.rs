@@ -31,9 +31,11 @@ mod imp {
     use std::sync::{Arc, Mutex};
 
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectAssociateCompletionPortInformation,
         JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList,
         JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
         TerminateJobObject,
@@ -50,9 +52,14 @@ mod imp {
 
     /// A Job Object.
     #[derive(Debug)]
-    pub struct Job(isize);
+    pub struct Job {
+        handle: isize,
+        /// shill: lazily-created I/O Completion Port associated once with this Job Object
+        /// (Windows allows only one association per Job Object without disassociating first).
+        iocp: Mutex<Option<isize>>,
+    }
 
-    // SAFETY: a job handle can be used from any thread.
+    // SAFETY: a job handle and IOCP handle can be used from any thread.
     unsafe impl Send for Job {}
     // SAFETY: as above; the calls made with it are thread-safe.
     unsafe impl Sync for Job {}
@@ -66,17 +73,37 @@ mod imp {
             if handle.is_null() {
                 return Err(std::io::Error::last_os_error());
             }
-            let job = Self(handle as isize);
+            let job = Self {
+                handle: handle as isize,
+                iocp: Mutex::new(None),
+            };
             job.set_kill_on_close(kill_on_close);
             Ok(job)
         }
 
+        /// shill: creates a job and fails if `kill_on_close` limit cannot be applied.
+        pub fn new_strict(kill_on_close: bool) -> std::io::Result<Self> {
+            // SAFETY: no name, default security; checked below.
+            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if handle.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            let job = Self {
+                handle: handle as isize,
+                iocp: Mutex::new(None),
+            };
+            if !job.set_kill_on_close(kill_on_close) {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(job)
+        }
+
         const fn handle(&self) -> HANDLE {
-            self.0 as HANDLE
+            self.handle as HANDLE
         }
 
         /// Sets or clears kill-on-close.
-        pub fn set_kill_on_close(&self, on: bool) {
+        pub fn set_kill_on_close(&self, on: bool) -> bool {
             // SAFETY: a zeroed limit structure is valid; only the flag is set.
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
             if on {
@@ -89,7 +116,103 @@ mod imp {
                     JobObjectExtendedLimitInformation,
                     (&raw const info).cast(),
                     u32::try_from(std::mem::size_of_val(&info)).unwrap_or(0),
-                );
+                ) != 0
+            }
+        }
+
+        /// shill: lazily creates and associates a single IOCP with this Job Object for its
+        /// lifetime, returning the port handle if association succeeded.
+        fn ensure_iocp(&self) -> Option<HANDLE> {
+            use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+
+            let mut guard = self
+                .iocp
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(raw) = *guard {
+                return (raw != 0).then_some(raw as HANDLE);
+            }
+            // SAFETY: creating a standalone completion port.
+            let port = unsafe {
+                CreateIoCompletionPort(INVALID_HANDLE_VALUE, std::ptr::null_mut(), 0, 1)
+            };
+            if port.is_null() {
+                *guard = Some(0);
+                return None;
+            }
+            let mut assoc = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+                CompletionKey: self.handle().cast(),
+                CompletionPort: port,
+            };
+            // SAFETY: associating a valid job with the completion port once.
+            let associated = unsafe {
+                SetInformationJobObject(
+                    self.handle(),
+                    JobObjectAssociateCompletionPortInformation,
+                    (&raw mut assoc).cast(),
+                    u32::try_from(std::mem::size_of_val(&assoc)).unwrap_or(0),
+                ) != 0
+            };
+            if !associated {
+                // SAFETY: port is valid and not stored.
+                unsafe { CloseHandle(port) };
+                *guard = Some(0);
+                return None;
+            }
+            *guard = Some(port as isize);
+            Some(port)
+        }
+
+        /// shill: blocks up to `timeout` until all processes in the job have exited, using
+        /// a persistent Win32 I/O Completion Port (`JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO`) with
+        /// accounting verification and a bounded sleep fallback if IOCP association fails.
+        pub fn wait_empty_for(&self, timeout: std::time::Duration) -> bool {
+            const JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO: u32 = 4;
+
+            if self.active_processes() == 0 {
+                return true;
+            }
+            let deadline = std::time::Instant::now() + timeout;
+            let Some(port) = self.ensure_iocp() else {
+                // Bounded sleep fallback so failure to associate an IOCP can never busy-spin.
+                loop {
+                    if self.active_processes() == 0 {
+                        return true;
+                    }
+                    let Some(rem) = deadline.checked_duration_since(std::time::Instant::now())
+                    else {
+                        return self.active_processes() == 0;
+                    };
+                    std::thread::sleep(rem.min(std::time::Duration::from_millis(50)));
+                }
+            };
+
+            loop {
+                if self.active_processes() == 0 {
+                    return true;
+                }
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    return self.active_processes() == 0;
+                };
+                let wait_ms = u32::try_from(rem.as_millis().min(1000)).unwrap_or(1000).max(1);
+                let mut msg_id: u32 = 0;
+                let mut key: usize = 0;
+                let mut overlapped: *mut windows_sys::Win32::System::IO::OVERLAPPED =
+                    std::ptr::null_mut();
+                // SAFETY: valid completion port owned by `self` and valid output pointers.
+                let ok = unsafe {
+                    GetQueuedCompletionStatus(
+                        port,
+                        &raw mut msg_id,
+                        &raw mut key,
+                        &raw mut overlapped,
+                        wait_ms,
+                    ) != 0
+                };
+                if ok && msg_id == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO && self.active_processes() == 0
+                {
+                    return true;
+                }
             }
         }
 
@@ -108,31 +231,44 @@ mod imp {
         /// shill: executable names of processes currently running in the job (zero wait).
         pub fn active_process_names(&self) -> Vec<String> {
             use std::os::windows::ffi::OsStringExt as _;
+            use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, GetLastError};
+            use windows_sys::Win32::System::JobObjects::JOBOBJECT_BASIC_PROCESS_ID_LIST;
 
-            #[repr(C)]
-            struct PidList {
-                assigned: u32,
-                in_list: u32,
-                pids: [usize; 64],
-            }
-            // SAFETY: zeroed buffer sized for JobObjectBasicProcessIdList.
-            let mut list: PidList = unsafe { std::mem::zeroed() };
-            let ok = unsafe {
-                QueryInformationJobObject(
-                    self.handle(),
-                    JobObjectBasicProcessIdList,
-                    (&raw mut list).cast(),
-                    u32::try_from(std::mem::size_of_val(&list)).unwrap_or(0),
-                    std::ptr::null_mut(),
-                )
-            } != 0;
-            if !ok {
-                return Vec::new();
-            }
-            let count = usize::try_from(list.in_list).unwrap_or(0).min(list.pids.len());
+            // shill: keep the variable-length PID array pointer-aligned and retry if
+            // the job outgrows the buffer, including between successive queries.
+            const HEADER_WORDS: usize =
+                std::mem::offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList)
+                    / size_of::<usize>();
+            let mut list = vec![0usize; HEADER_WORDS + 64];
+            let count = loop {
+                let Ok(bytes) = u32::try_from(size_of_val(list.as_slice())) else {
+                    return Vec::new();
+                };
+                // SAFETY: the buffer fits the header and at least one PID, and
+                // `bytes` is the size of the entire writable allocation in use.
+                let ok = unsafe {
+                    QueryInformationJobObject(
+                        self.handle(),
+                        JobObjectBasicProcessIdList,
+                        list.as_mut_ptr().cast(),
+                        bytes,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok != 0 {
+                    // SAFETY: the successful query initialized the aligned header.
+                    let info = unsafe { &*list.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() };
+                    break usize::try_from(info.NumberOfProcessIdsInList).unwrap_or(0);
+                }
+                // SAFETY: read this thread's error immediately after the failed query.
+                if unsafe { GetLastError() } != ERROR_MORE_DATA || bytes > u32::MAX / 2 {
+                    return Vec::new();
+                }
+                list.resize(list.len() * 2, 0);
+            };
             let mut names = Vec::new();
             let mut buf = vec![0u16; 1024];
-            for &raw_pid in &list.pids[..count] {
+            for &raw_pid in list[HEADER_WORDS..].iter().take(count) {
                 let Ok(pid) = u32::try_from(raw_pid) else {
                     continue;
                 };
@@ -200,6 +336,12 @@ mod imp {
 
     impl Drop for Job {
         fn drop(&mut self) {
+            if let Some(raw) = self.iocp.get_mut().ok().and_then(|o| o.take())
+                && raw != 0
+            {
+                // SAFETY: IOCP handle owned by this Job, closed once.
+                unsafe { CloseHandle(raw as HANDLE) };
+            }
             // SAFETY: a handle this owns, closed once.
             unsafe { CloseHandle(self.handle()) };
         }
@@ -269,6 +411,30 @@ mod imp {
         Ok((child, foreground))
     }
 
+    /// shill: strict containment launcher for MCP. Fails and terminates the suspended
+    /// child if Job Object assignment fails so timeouts/kills can never leak uncontained trees.
+    pub fn start_strict(
+        cmd: &mut tokio::process::Command,
+        job: &Arc<Job>,
+    ) -> std::io::Result<tokio::process::Child> {
+        let mut child = cmd.spawn()?;
+        let assigned = child.raw_handle().is_some_and(|h| job.assign(h));
+        if !assigned {
+            let err = std::io::Error::last_os_error();
+            let _ = child.start_kill();
+            return Err(err);
+        }
+        let resumed = match child.raw_handle() {
+            Some(handle) => resume(handle),
+            None => Err(std::io::Error::other("the started process has no handle")),
+        };
+        if let Err(e) = resumed {
+            let _ = child.start_kill();
+            return Err(e);
+        }
+        Ok(child)
+    }
+
     /// As [`start`], for a `std` process (`exec`): always a foreground job.
     pub fn start_std(
         cmd: &mut std::process::Command,
@@ -315,7 +481,10 @@ mod imp {
     /// Records `pid` as the `$!` of `job`.
     pub fn register_background(pid: ProcessId, job: &Arc<Job>) {
         let mut map = BACKGROUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.get_or_insert_with(HashMap::new).insert(pid, Arc::clone(job));
+        let map = map.get_or_insert_with(HashMap::new);
+        // shill: prune completed jobs so finished Job Object handles do not accumulate.
+        map.retain(|_, existing| existing.active_processes() > 0);
+        map.insert(pid, Arc::clone(job));
     }
 
     /// The background job whose `$!` is `pid`, if any.
@@ -326,13 +495,13 @@ mod imp {
 
     /// The `$!` of each background job with processes still running.
     pub fn running_background() -> Vec<ProcessId> {
-        let map = BACKGROUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut pids: Vec<ProcessId> = map
-            .iter()
-            .flatten()
-            .filter(|(_, job)| job.active_processes() > 0)
-            .map(|(&pid, _)| pid)
-            .collect();
+        let mut map = BACKGROUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(map) = map.as_mut() else {
+            return Vec::new();
+        };
+        // shill: prune completed jobs on query to release kernel handles promptly.
+        map.retain(|_, job| job.active_processes() > 0);
+        let mut pids: Vec<ProcessId> = map.keys().copied().collect();
         pids.sort_unstable();
         pids
     }

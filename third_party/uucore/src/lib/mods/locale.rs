@@ -463,7 +463,31 @@ fn create_wasi_bundle_from_embedded(
     }
 }
 
+// shill: thread-local pending utility name for lazy Fluent initialization.
+thread_local! {
+    static PENDING_LOCALIZATION: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// shill: records the utility name so Fluent locale files are loaded lazily on the first
+/// translated message (errors, `--help`, etc.) instead of on every happy-path coreutil run.
+pub fn setup_localization_lazy(p: &str) {
+    PENDING_LOCALIZATION.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.is_none() {
+            *guard = Some(p.to_owned());
+        }
+    });
+}
+
+fn ensure_lazy_localization() {
+    let pending = PENDING_LOCALIZATION.with(|slot| slot.borrow_mut().take());
+    if let Some(p) = pending {
+        let _ = setup_localization(&p);
+    }
+}
+
 fn get_message_internal(id: &str, args: Option<FluentArgs>) -> String {
+    ensure_lazy_localization();
     LOCALIZER.with(|lock| {
         lock.get()
             .map_or_else(|| id.to_string(), |loc| loc.format(id, args.as_ref())) // Return the key ID if localizer not initialized

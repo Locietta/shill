@@ -2,7 +2,7 @@
 //! This runs on any OS; the conformance suite re-checks the parse side on real Windows.
 
 use serde::Deserialize;
-use sill_winargs::{encode_bat, encode_exe, encode_exe_bytes};
+use shill_winargs::{encode_bat, encode_exe, encode_exe_bytes};
 
 #[derive(Deserialize)]
 struct Spec {

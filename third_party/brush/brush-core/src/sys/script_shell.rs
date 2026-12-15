@@ -17,7 +17,7 @@
 //! adds nothing: an environment variable outranks `.npmrc` for npm, so setting it
 //! regardless would silently override a project that chose cmd.exe. Processes started
 //! by the package manager inherit the variables, and those are then set. Dependency
-//! install scripts are included. `SILL_NO_ENV_DEFAULTS=1` turns this off.
+//! install scripts are included. `SHILL_NO_ENV_DEFAULTS=1` turns this off.
 
 #![cfg_attr(not(windows), allow(dead_code, reason = "used on Windows; tested everywhere"))]
 
@@ -48,9 +48,14 @@ pub(crate) fn add_defaults<S: AsRef<str>>(
     }
     let no_defaults = get(env, "SHILL_NO_ENV_DEFAULTS")
         .filter(|v| !v.is_empty())
-        .or_else(|| get(env, "SILL_NO_ENV_DEFAULTS").filter(|v| !v.is_empty()))
         .is_some_and(|v| v != "0");
-    if no_defaults {
+    // shill: even an empty script-shell override wins. Check borrowed names before
+    // resolving the executable or constructing any ancestor config paths.
+    if no_defaults
+        || env
+            .iter()
+            .any(|(name, _)| key_matches(name, NPM_VAR) || key_matches(name, PNPM_VAR))
+    {
         return;
     }
     let Some(shell) = own_path() else { return };
@@ -95,8 +100,6 @@ fn own_path() -> Option<String> {
 /// Where a script shell could be configured.
 #[derive(Debug, Default)]
 struct Sources {
-    /// Names of the variables in the child's environment.
-    env_names: Vec<String>,
     /// `.npmrc`-format files: project (every ancestor of the working directory), user,
     /// global and npm's builtin.
     npmrc_files: Vec<PathBuf>,
@@ -106,10 +109,7 @@ struct Sources {
 
 impl Sources {
     fn new(program: &Path, working_dir: &Path, env: &[(String, String)]) -> Self {
-        let mut s = Self {
-            env_names: env.iter().map(|(k, _)| k.clone()).collect(),
-            ..Self::default()
-        };
+        let mut s = Self::default();
         for dir in working_dir.ancestors() {
             s.npmrc_files.push(dir.join(".npmrc"));
             s.pnpm_yaml_files.push(dir.join("pnpm-workspace.yaml"));
@@ -153,10 +153,7 @@ impl Sources {
 }
 
 fn is_configured(sources: &Sources) -> bool {
-    sources.env_names.iter().any(|name| {
-        let key = normalize_key(name);
-        key == NPM_VAR || key == PNPM_VAR
-    }) || sources
+    sources
         .npmrc_files
         .iter()
         .any(|f| std::fs::read_to_string(f).is_ok_and(|text| npmrc_sets_script_shell(&text)))
@@ -166,9 +163,14 @@ fn is_configured(sources: &Sources) -> bool {
             .any(|f| std::fs::read_to_string(f).is_ok_and(|text| yaml_sets_script_shell(&text)))
 }
 
-/// Config keys compare case-insensitively, with `-` and `_` alike (npm's env names).
-fn normalize_key(key: &str) -> String {
-    key.trim().to_ascii_lowercase().replace('-', "_")
+/// shill: compare against a lowercase, underscored npm key without allocating per variable.
+fn key_matches(key: &str, expected: &str) -> bool {
+    let key = key.trim();
+    key.len() == expected.len()
+        && key
+            .bytes()
+            .zip(expected.bytes())
+            .all(|(a, b)| a.eq_ignore_ascii_case(&b) || (a == b'-' && b == b'_'))
 }
 
 /// Whether an `.npmrc` (ini) text has a `script-shell` key.
@@ -176,7 +178,9 @@ fn npmrc_sets_script_shell(text: &str) -> bool {
     text.lines().any(|line| {
         let line = line.trim();
         !line.starts_with([';', '#'])
-            && line.split_once('=').is_some_and(|(key, _)| normalize_key(key) == "script_shell")
+            && line
+                .split_once('=')
+                .is_some_and(|(key, _)| key_matches(key, "script_shell"))
     })
 }
 
@@ -204,7 +208,7 @@ fn npm_env<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
     let want = format!("npm_config_{key}");
     env.iter()
         .rev()
-        .find(|(k, _)| normalize_key(k) == want)
+        .find(|(k, _)| key_matches(k, &want))
         .map(|(_, v)| v.as_str())
         .filter(|v| !v.is_empty())
 }
@@ -278,7 +282,7 @@ mod tests {
 
     fn dir() -> PathBuf {
         let d = std::env::temp_dir().join(format!(
-            "sill-script-shell-{}-{}",
+            "shill-script-shell-{}-{}",
             std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ));
@@ -330,15 +334,13 @@ mod tests {
     #[test]
     fn opt_out() {
         let root = dir();
-        for env in [
-            vec![("SILL_NO_ENV_DEFAULTS", "1")],
-            vec![("SHILL_NO_ENV_DEFAULTS", "1")],
-            vec![("SHILL_NO_ENV_DEFAULTS", ""), ("SILL_NO_ENV_DEFAULTS", "1")],
-        ] {
-            let mut e = isolated(&root, &env);
-            add_defaults(&npm(&root), NO_ARGS, &root, &mut e);
-            assert_eq!(get(&e, NPM_VAR), None, "{env:?}");
-        }
+        let mut e = isolated(&root, &[("SHILL_NO_ENV_DEFAULTS", "1")]);
+        add_defaults(&npm(&root), NO_ARGS, &root, &mut e);
+        assert_eq!(get(&e, NPM_VAR), None);
+
+        let mut e = isolated(&root, &[("SHILL_NO_ENV_DEFAULTS", "0")]);
+        add_defaults(&npm(&root), NO_ARGS, &root, &mut e);
+        assert!(get(&e, NPM_VAR).is_some());
     }
 
     #[test]

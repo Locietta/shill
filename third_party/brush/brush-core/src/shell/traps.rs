@@ -14,7 +14,8 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
 
     /// Invokes the `EXIT` trap handler, if any. If the handler exits the shell, returns
     /// the status it exits with, having made it the shell's last exit status.
-    pub(crate) async fn run_exit_trap(&mut self) -> Result<Option<u8>, error::Error> {
+    // shill: public for `brush_shell::mcp_worker` EXIT trap execution between persistent calls.
+    pub async fn run_exit_trap(&mut self) -> Result<Option<u8>, error::Error> {
         if !self.traps.handles(TrapSignal::Exit) {
             return Ok(None);
         }

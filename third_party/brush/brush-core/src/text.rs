@@ -16,6 +16,14 @@ pub fn decode_output(bytes: &[u8]) -> String {
     }
 }
 
+/// shill: owned variant of [`decode_output`] that avoids copying valid UTF-8 buffers.
+pub fn decode_output_owned(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => decode_with(e.as_bytes(), system_ansi_code_page()),
+    }
+}
+
 /// [`decode_output`] with the given ANSI code page (`None`: there's none to try).
 pub fn decode_with(bytes: &[u8], ansi: Option<u32>) -> String {
     let mut text = String::with_capacity(bytes.len());
@@ -37,9 +45,13 @@ pub fn decode_with(bytes: &[u8], ansi: Option<u32>) -> String {
 /// The ANSI code page, unless it's UTF-8 already (or there's none).
 #[cfg(windows)]
 pub fn system_ansi_code_page() -> Option<u32> {
-    // SAFETY: plain Win32 call.
-    let acp = unsafe { windows_sys::Win32::Globalization::GetACP() };
-    (acp != 65001).then_some(acp)
+    // shill: process ANSI code page is fixed at boot; cache it once.
+    static ACP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *ACP.get_or_init(|| {
+        // SAFETY: plain Win32 call.
+        let acp = unsafe { windows_sys::Win32::Globalization::GetACP() };
+        (acp != 65001).then_some(acp)
+    })
 }
 
 /// The ANSI code page, unless it's UTF-8 already (or there's none).

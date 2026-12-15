@@ -62,8 +62,6 @@ $tmp = Join-Path ([IO.Path]::GetTempPath()) ("shill-install-" + [Guid]::NewGuid(
 Expand-Archive -Path $Zip -DestinationPath $tmp
 $src = if (Test-Path (Join-Path $tmp 'shill\bash.exe')) {
     Join-Path $tmp 'shill'
-} elseif (Test-Path (Join-Path $tmp 'sill\bash.exe')) {
-    Join-Path $tmp 'sill'
 } else {
     $tmp
 }

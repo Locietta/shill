@@ -84,7 +84,7 @@ impl<SE: extensions::ShellExtensions> crate::Shell<SE> {
         let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
         let base = base.strip_suffix(".exe").unwrap_or(base);
         // The shell itself goes by its bare name; a script, by the path it was run as.
-        let label = if base.is_empty() || matches!(base, "bash" | "sh" | "sill" | "brush") {
+        let label = if base.is_empty() || matches!(base, "bash" | "sh" | "shill" | "brush") {
             if base.is_empty() { "bash".to_owned() } else { base.to_owned() }
         } else {
             name.replace('\\', "/")

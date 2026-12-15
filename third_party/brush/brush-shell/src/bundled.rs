@@ -28,7 +28,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -46,11 +46,11 @@ use brush_core::extensions::ShellExtensions;
 /// literal token.
 pub const DISPATCH_FLAG: &str = "--invoke-bundled";
 
-/// sill: `<exe> NAME --invoke-bundled --sill-args-file FILE`: the arguments, NUL-separated,
+/// shill: `<exe> NAME --invoke-bundled --shill-args-file FILE`: the arguments, NUL-separated,
 /// are in FILE. A Windows command line holds at most 32,767 characters, so `ls data/*` or
 /// `rm -f build/*.o` over a few thousand files failed ("filename or extension too long")
-/// where Linux's limit is about 2 MB. The callee is sill itself, so it can take them this way.
-const ARGS_FILE_FLAG: &str = "--sill-args-file";
+/// where Linux's limit is about 2 MB. The callee is shill itself, so it can take them this way.
+const ARGS_FILE_FLAG: &str = "--shill-args-file";
 
 /// Command-line length above which the shim passes arguments in a file.
 const ARGS_FILE_THRESHOLD: usize = 30_000;
@@ -148,11 +148,15 @@ pub fn maybe_dispatch() -> Option<i32> {
         [flag, path] if flag == ARGS_FILE_FLAG => {
             let data = std::fs::read(path).unwrap_or_default();
             let _ = std::fs::remove_file(path);
-            from_file = String::from_utf8_lossy(&data)
-                .split('\0')
-                .filter(|a| !a.is_empty() || data.is_empty())
-                .map(OsString::from)
-                .collect::<Vec<_>>();
+            // shill: each argument is NUL-terminated when written (empty file => 0 args),
+            // preserving legitimate empty-string `""` arguments.
+            from_file = if data.is_empty() {
+                Vec::new()
+            } else {
+                let text = String::from_utf8_lossy(&data);
+                let trimmed = text.strip_suffix('\0').unwrap_or(&text);
+                trimmed.split('\0').map(OsString::from).collect()
+            };
             &from_file
         }
         _ => args,
@@ -166,7 +170,22 @@ pub fn maybe_dispatch() -> Option<i32> {
         return Some(exit_code(ExecutionExitCode::NotFound));
     };
 
-    let Some(func) = REGISTRY.get().and_then(|r| r.get(name_str)) else {
+    // shill: zero-allocation static lookup when REGISTRY hasn't been installed yet
+    // (early `--invoke-bundled` fast path in `shill::run()`).
+    let func = REGISTRY
+        .get()
+        .and_then(|r| r.get(name_str).copied())
+        .or_else(|| {
+            #[cfg(feature = "experimental-bundled-coreutils")]
+            {
+                brush_coreutils_builtins::lookup_bundled_command(name_str)
+            }
+            #[cfg(not(feature = "experimental-bundled-coreutils"))]
+            {
+                None
+            }
+        });
+    let Some(func) = func else {
         eprintln!("brush: unknown bundled command: {name_str}");
         return Some(exit_code(ExecutionExitCode::NotFound));
     };
@@ -289,6 +308,13 @@ impl<SE: ShellExtensions> Builtin<SE> for BundledCommand {
         self,
         context: ExecutionContext<'_, SE>,
     ) -> Result<brush_core::ExecutionResult, Self::Error> {
+        // shill: in-process fast path for hot trivial coreutils (`seq`, `wc`, `cat`, `head`,
+        // `tail`, `basename`, `dirname`) on common flag/operand shapes, avoiding a ~25 ms
+        // Windows `CreateProcessW` re-exec on pipelines and command substitutions.
+        if let Some(code) = try_run_in_process(&context, &self.args) {
+            return Ok(ExecutionExitCode::from(code).into());
+        }
+
         let exe_path = if let Some(p) = self_exe() {
             p.to_string_lossy().into_owned()
         } else {
@@ -328,16 +354,18 @@ impl<SE: ShellExtensions> Builtin<SE> for BundledCommand {
         if cfg!(windows) && total > ARGS_FILE_THRESHOLD {
             static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let path = std::env::temp_dir().join(format!(
-                "sill-args-{}-{}.txt",
+                "shill-args-{}-{}.txt",
                 std::process::id(),
                 N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             ));
-            let joined: Vec<&str> = self
-                .args
-                .iter()
-                .filter_map(|a| if let CommandArg::String(s) = a { Some(s.as_str()) } else { None })
-                .collect();
-            if std::fs::write(&path, joined.join("\0")).is_ok() {
+            let mut payload = String::new();
+            for a in &self.args {
+                if let CommandArg::String(s) = a {
+                    payload.push_str(s);
+                    payload.push('\0');
+                }
+            }
+            if std::fs::write(&path, payload).is_ok() {
                 child_args.push(CommandArg::String(ARGS_FILE_FLAG.into()));
                 child_args.push(CommandArg::String(path.to_string_lossy().into_owned()));
                 args_file = Some(path);
@@ -387,5 +415,522 @@ pub fn register_shims<SE: ShellExtensions>(shell: &mut brush_core::Shell<SE>) {
         shell
             .builtins_mut()
             .register_if_absent(name.clone(), Registration::of::<BundledCommand>());
+    }
+}
+
+/// shill: in-process fast paths for ultra-hot trivial coreutils (`seq`, `wc`, `cat`, `head`,
+/// `tail`, `basename`, `dirname`). Returns `None` for any flag, option, or error case that
+/// should fall back to the full bundled uutils subprocess.
+fn try_run_in_process<SE: ShellExtensions>(
+    context: &ExecutionContext<'_, SE>,
+    raw_args: &[CommandArg],
+) -> Option<u8> {
+    let mut args: Vec<&str> = Vec::with_capacity(raw_args.len());
+    for a in raw_args {
+        match a {
+            CommandArg::String(s) => args.push(s.as_str()),
+            CommandArg::Assignment(_) => return None,
+        }
+    }
+    // Never intercept `--help` or `--version`; let uutils render exact help/version text.
+    if args.iter().any(|&a| a == "--help" || a == "--version") {
+        return None;
+    }
+
+    match context.command_name.as_str() {
+        "seq" => fast_seq(context, &args),
+        "wc" => fast_wc(context, &args),
+        "cat" => fast_cat(context, &args),
+        "head" => fast_head(context, &args),
+        "tail" => fast_tail(context, &args),
+        "basename" => fast_basename(context, &args),
+        "dirname" => fast_dirname(context, &args),
+        _ => None,
+    }
+}
+
+enum WriteOutcome {
+    Ok,
+    BrokenPipe,
+    Err,
+}
+
+fn write_chunk(w: &mut impl Write, data: &[u8]) -> WriteOutcome {
+    match w.write_all(data) {
+        Ok(()) => WriteOutcome::Ok,
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => WriteOutcome::BrokenPipe,
+        Err(_) => WriteOutcome::Err,
+    }
+}
+
+fn resolve_fast_path<SE: ShellExtensions>(
+    context: &ExecutionContext<'_, SE>,
+    raw: &str,
+) -> Option<std::path::PathBuf> {
+    // Let uutils handle `/dev/null` or special paths consistently.
+    if raw == "/dev/null" {
+        return None;
+    }
+    let p = std::path::Path::new(raw);
+    let mapped = brush_core::sys::fs::map_shell_path(p).unwrap_or_else(|| p.to_path_buf());
+    Some(if mapped.is_absolute() {
+        mapped
+    } else {
+        context.shell.working_dir().join(mapped)
+    })
+}
+
+fn fast_seq<SE: ShellExtensions>(context: &ExecutionContext<'_, SE>, args: &[&str]) -> Option<u8> {
+    // Preserve GNU `seq -0 1` -> `-0` formatting by delegating `-0` arguments to uutils.
+    if args.iter().any(|&a| a == "-0" || a.starts_with("-0.")) {
+        return None;
+    }
+    let (first, step, last): (i128, i128, i128) = match args {
+        [last] => (1, 1, last.parse().ok()?),
+        [first, last] => (first.parse().ok()?, 1, last.parse().ok()?),
+        [first, step, last] => (first.parse().ok()?, step.parse().ok()?, last.parse().ok()?),
+        _ => return None,
+    };
+    if step == 0 {
+        return None;
+    }
+    // Check overflow bounds up front so we never fall back after emitting partial output.
+    if (step > 0 && last.checked_add(step).is_none())
+        || (step < 0 && last.checked_add(step).is_none())
+    {
+        return None;
+    }
+    let mut out = context.stdout();
+    let mut buf = String::with_capacity(4096);
+    let mut cur = first;
+    while (step > 0 && cur <= last) || (step < 0 && cur >= last) {
+        use std::fmt::Write as _;
+        let _ = writeln!(buf, "{cur}");
+        if buf.len() >= 16 * 1024 {
+            match write_chunk(&mut out, buf.as_bytes()) {
+                WriteOutcome::Ok => buf.clear(),
+                WriteOutcome::BrokenPipe => return Some(0),
+                WriteOutcome::Err => return Some(1),
+            }
+        }
+        cur += step;
+    }
+    if !buf.is_empty() {
+        return match write_chunk(&mut out, buf.as_bytes()) {
+            WriteOutcome::Ok | WriteOutcome::BrokenPipe => Some(0),
+            WriteOutcome::Err => Some(1),
+        };
+    }
+    Some(0)
+}
+
+fn fast_wc<SE: ShellExtensions>(context: &ExecutionContext<'_, SE>, args: &[&str]) -> Option<u8> {
+    // Only fast-path `-l` and `-c` (single flag, single file or stdin); delegate `-w`/`-m`/`-L`
+    // to uutils for exact Unicode and vertical-tab whitespace semantics.
+    let mut lines = false;
+    let mut bytes = false;
+    let mut files: Vec<&str> = Vec::new();
+    let mut end_opts = false;
+
+    for &a in args {
+        if !end_opts && a == "--" {
+            end_opts = true;
+            continue;
+        }
+        if !end_opts && a.starts_with('-') && a.len() > 1 {
+            if a.starts_with("--") {
+                match a {
+                    "--lines" => lines = true,
+                    "--bytes" => bytes = true,
+                    _ => return None,
+                }
+            } else {
+                for ch in a[1..].chars() {
+                    match ch {
+                        'l' => lines = true,
+                        'c' => bytes = true,
+                        _ => return None,
+                    }
+                }
+            }
+        } else {
+            files.push(a);
+        }
+    }
+    if files.len() > 1 || (u8::from(lines) + u8::from(bytes)) != 1 {
+        return None;
+    }
+
+    // Validate & prepare source BEFORE reading any non-replayable stdin.
+    let count: u64 = if let Some(&f) = files.first() {
+        if f == "-" {
+            let mut stdin = context.stdin();
+            let mut buf = [0u8; 32 * 1024];
+            let mut total = 0u64;
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        total += if lines {
+                            buf[..n].iter().filter(|&&b| b == b'\n').count() as u64
+                        } else {
+                            n as u64
+                        };
+                    }
+                    Err(_) => return Some(1),
+                }
+            }
+            total
+        } else {
+            // If MSYS path mapping rewrites the operand, defer to uutils so printed name matches.
+            if brush_core::sys::fs::map_shell_path(std::path::Path::new(f)).is_some() {
+                return None;
+            }
+            let path = resolve_fast_path(context, f)?;
+            let mut file = std::fs::File::open(&path).ok()?;
+            let meta = file.metadata().ok()?;
+            if meta.is_dir() {
+                return None;
+            }
+            if bytes && meta.is_file() {
+                meta.len()
+            } else {
+                let mut buf = [0u8; 32 * 1024];
+                let mut total = 0u64;
+                loop {
+                    match file.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            total += if lines {
+                                buf[..n].iter().filter(|&&b| b == b'\n').count() as u64
+                            } else {
+                                n as u64
+                            };
+                        }
+                        Err(_) => return Some(1),
+                    }
+                }
+                total
+            }
+        }
+    } else {
+        let mut stdin = context.stdin();
+        let mut buf = [0u8; 32 * 1024];
+        let mut total = 0u64;
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += if lines {
+                        buf[..n].iter().filter(|&&b| b == b'\n').count() as u64
+                    } else {
+                        n as u64
+                    };
+                }
+                Err(_) => return Some(1),
+            }
+        }
+        total
+    };
+
+    let line = match files.first() {
+        Some(&f) => format!("{count} {f}\n"),
+        None => format!("{count}\n"),
+    };
+    match write_chunk(&mut context.stdout(), line.as_bytes()) {
+        WriteOutcome::Ok | WriteOutcome::BrokenPipe => Some(0),
+        WriteOutcome::Err => Some(1),
+    }
+}
+
+fn fast_cat<SE: ShellExtensions>(context: &ExecutionContext<'_, SE>, args: &[&str]) -> Option<u8> {
+    if args.len() > 1 || args.iter().any(|&a| a.starts_with('-') && a != "-") {
+        return None;
+    }
+    let mut out = context.stdout();
+    // Guard against `cat f >> f` infinite self-append: when reading a named file, only use
+    // the fast path if stdout is a pipe (never a regular file that could alias the input).
+    let Some(&operand) = args.first() else {
+        let mut stdin = context.stdin();
+        return match std::io::copy(&mut stdin, &mut out) {
+            Ok(_) => Some(0),
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Some(0),
+            Err(_) => Some(1),
+        };
+    };
+    if operand == "-" {
+        let mut stdin = context.stdin();
+        return match std::io::copy(&mut stdin, &mut out) {
+            Ok(_) => Some(0),
+            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Some(0),
+            Err(_) => Some(1),
+        };
+    }
+    if !matches!(
+        context
+            .params
+            .try_fd(context.shell, brush_core::openfiles::OpenFiles::STDOUT_FD),
+        Some(brush_core::openfiles::OpenFile::PipeWriter(_))
+    ) {
+        return None;
+    }
+    let path = resolve_fast_path(context, operand)?;
+    let mut file = std::fs::File::open(&path).ok()?;
+    if file.metadata().ok()?.is_dir() {
+        return None;
+    }
+    match std::io::copy(&mut file, &mut out) {
+        Ok(_) => Some(0),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Some(0),
+        Err(_) => Some(1),
+    }
+}
+
+fn parse_head_tail_args<'a>(args: &[&'a str]) -> Option<(usize, Option<&'a str>)> {
+    let mut n: usize = 10;
+    let mut file: Option<&'a str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if a == "-n" {
+            let val = *args.get(i + 1)?;
+            if val.starts_with(['+', '-']) {
+                return None;
+            }
+            n = val.parse().ok()?;
+            i += 2;
+        } else if let Some(rest) = a.strip_prefix("-n") {
+            if rest.starts_with(['+', '-']) {
+                return None;
+            }
+            n = rest.parse().ok()?;
+            i += 1;
+        } else if let Some(rest) = a.strip_prefix('-') {
+            if rest.is_empty() {
+                if file.is_some() {
+                    return None;
+                }
+                file = Some("-");
+                i += 1;
+            } else if rest.bytes().all(|b| b.is_ascii_digit()) {
+                n = rest.parse().ok()?;
+                i += 1;
+            } else {
+                return None;
+            }
+        } else {
+            if file.is_some() {
+                return None;
+            }
+            file = Some(a);
+            i += 1;
+        }
+    }
+    Some((n, file))
+}
+
+fn fast_head<SE: ShellExtensions>(context: &ExecutionContext<'_, SE>, args: &[&str]) -> Option<u8> {
+    let (n, file) = parse_head_tail_args(args)?;
+    let mut out = context.stdout();
+
+    // Stream bounded 8 KiB chunks without allocating an entire newline-free binary file.
+    let mut copy_n_lines = |reader: &mut dyn Read| -> u8 {
+        if n == 0 {
+            return 0;
+        }
+        let mut buf = [0u8; 8192];
+        let mut remaining = n;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => return 0,
+                Ok(got) => {
+                    let chunk = &buf[..got];
+                    let mut end = got;
+                    for (idx, &b) in chunk.iter().enumerate() {
+                        if b == b'\n' {
+                            remaining -= 1;
+                            if remaining == 0 {
+                                end = idx + 1;
+                                break;
+                            }
+                        }
+                    }
+                    match write_chunk(&mut out, &chunk[..end]) {
+                        WriteOutcome::Ok => {}
+                        WriteOutcome::BrokenPipe => return 0,
+                        WriteOutcome::Err => return 1,
+                    }
+                    if remaining == 0 {
+                        return 0;
+                    }
+                }
+                Err(_) => return 1,
+            }
+        }
+    };
+
+    match file {
+        None | Some("-") => {
+            // Never read ahead from a seekable shared stdin file (e.g. `{ head -1; head -1; } < f`).
+            if !matches!(
+                context
+                    .params
+                    .try_fd(context.shell, brush_core::openfiles::OpenFiles::STDIN_FD),
+                Some(brush_core::openfiles::OpenFile::PipeReader(_))
+            ) {
+                return None;
+            }
+            let mut stdin = context.stdin();
+            Some(copy_n_lines(&mut stdin))
+        }
+        Some(f) => {
+            // Open and validate file even when `n == 0` so `head -n 0 missing` still errors.
+            let path = resolve_fast_path(context, f)?;
+            let mut file = std::fs::File::open(&path).ok()?;
+            if file.metadata().ok()?.is_dir() {
+                return None;
+            }
+            Some(copy_n_lines(&mut file))
+        }
+    }
+}
+
+fn fast_tail<SE: ShellExtensions>(context: &ExecutionContext<'_, SE>, args: &[&str]) -> Option<u8> {
+    use std::collections::VecDeque;
+
+    const MAX_FAST_TAIL_FILE_BYTES: u64 = 256 * 1024;
+    const MAX_FAST_TAIL_LINE_BYTES: usize = 64 * 1024;
+
+    let (n, file) = parse_head_tail_args(args)?;
+    let mut out = context.stdout();
+
+    let mut tail_reader = |reader: &mut dyn BufRead| -> u8 {
+        if n == 0 {
+            return 0;
+        }
+        let mut ring: VecDeque<Vec<u8>> = VecDeque::with_capacity(n.min(1024));
+        loop {
+            let mut line = Vec::new();
+            let got = match reader.read_until(b'\n', &mut line) {
+                Ok(g) => g,
+                Err(_) => return 1,
+            };
+            if got == 0 {
+                break;
+            }
+            if line.len() > MAX_FAST_TAIL_LINE_BYTES && ring.len() >= n {
+                ring.pop_front();
+            } else if ring.len() == n {
+                ring.pop_front();
+            }
+            ring.push_back(line);
+        }
+        for line in ring {
+            match write_chunk(&mut out, &line) {
+                WriteOutcome::Ok => {}
+                WriteOutcome::BrokenPipe => return 0,
+                WriteOutcome::Err => return 1,
+            }
+        }
+        0
+    };
+
+    match file {
+        None | Some("-") => {
+            if !matches!(
+                context
+                    .params
+                    .try_fd(context.shell, brush_core::openfiles::OpenFiles::STDIN_FD),
+                Some(brush_core::openfiles::OpenFile::PipeReader(_))
+            ) {
+                return None;
+            }
+            let mut r = std::io::BufReader::new(context.stdin());
+            Some(tail_reader(&mut r))
+        }
+        Some(f) => {
+            // Defer large files (> 256 KiB) to uutils' reverse-seek implementation, and validate
+            // the file exists even when `n == 0`.
+            let path = resolve_fast_path(context, f)?;
+            let file = std::fs::File::open(&path).ok()?;
+            let meta = file.metadata().ok()?;
+            if meta.is_dir() || meta.len() > MAX_FAST_TAIL_FILE_BYTES {
+                return None;
+            }
+            let mut r = std::io::BufReader::new(file);
+            Some(tail_reader(&mut r))
+        }
+    }
+}
+
+fn fast_basename<SE: ShellExtensions>(
+    context: &ExecutionContext<'_, SE>,
+    args: &[&str],
+) -> Option<u8> {
+    let (raw, suffix) = match args {
+        [a] if !a.starts_with('-') => (*a, None),
+        [a, s] if !a.starts_with('-') => (*a, Some(*s)),
+        _ => return None,
+    };
+    // Let uutils handle Windows drive prefixes (`C:/`, `C:foo`) and UNC roots (`//srv/share`).
+    if raw.contains(':') || raw.starts_with("//") || raw.starts_with("\\\\") {
+        return None;
+    }
+    if raw.is_empty() {
+        return match write_chunk(&mut context.stdout(), b"\n") {
+            WriteOutcome::Ok | WriteOutcome::BrokenPipe => Some(0),
+            WriteOutcome::Err => Some(1),
+        };
+    }
+    let seps: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    let trimmed = raw.trim_end_matches(seps);
+    let base = if trimmed.is_empty() {
+        "/"
+    } else {
+        trimmed.rsplit(seps).next().unwrap_or(trimmed)
+    };
+    let final_base = match suffix {
+        Some(s) if !s.is_empty() && base.len() > s.len() => base.strip_suffix(s).unwrap_or(base),
+        _ => base,
+    };
+    let mut out = String::with_capacity(final_base.len() + 1);
+    out.push_str(final_base);
+    out.push('\n');
+    match write_chunk(&mut context.stdout(), out.as_bytes()) {
+        WriteOutcome::Ok | WriteOutcome::BrokenPipe => Some(0),
+        WriteOutcome::Err => Some(1),
+    }
+}
+
+fn fast_dirname<SE: ShellExtensions>(
+    context: &ExecutionContext<'_, SE>,
+    args: &[&str],
+) -> Option<u8> {
+    let [raw] = args else {
+        return None;
+    };
+    if raw.starts_with('-') {
+        return None;
+    }
+    // Let uutils handle Windows drive prefixes (`C:/Windows`, `C:/`, `E:/OSS`) and UNC roots.
+    if raw.contains(':') || raw.starts_with("//") || raw.starts_with("\\\\") {
+        return None;
+    }
+    let seps: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    let trimmed = raw.trim_end_matches(seps);
+    let dir = if trimmed.is_empty() {
+        if raw.is_empty() { "." } else { "/" }
+    } else if let Some(idx) = trimmed.rfind(seps) {
+        let prefix = trimmed[..idx].trim_end_matches(seps);
+        if prefix.is_empty() { "/" } else { prefix }
+    } else {
+        "."
+    };
+    let mut out = String::with_capacity(dir.len() + 1);
+    out.push_str(dir);
+    out.push('\n');
+    match write_chunk(&mut context.stdout(), out.as_bytes()) {
+        WriteOutcome::Ok | WriteOutcome::BrokenPipe => Some(0),
+        WriteOutcome::Err => Some(1),
     }
 }

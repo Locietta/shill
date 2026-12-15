@@ -139,7 +139,11 @@ impl ShellEnvironment {
         // Either way, don't pop a scope that isn't the one expected.
         match self.scopes.last() {
             Some((actual_scope_type, _)) if *actual_scope_type == expected_scope_type => {
-                self.scopes.pop();
+                if let Some((_, popped)) = self.scopes.pop() {
+                    // shill: keep entry_count accurate across scope push/pop cycles so
+                    // HashMap::with_capacity doesn't grow without bound.
+                    self.entry_count = self.entry_count.saturating_sub(popped.variables.len());
+                }
                 Ok(())
             }
             Some((actual_scope_type, _)) => Err(error::ErrorKind::UnexpectedScopeType {
@@ -281,9 +285,14 @@ impl ShellEnvironment {
     /// variable itself if it isn't a nameref, `None` if the chain ends at an array element
     /// or loops.
     pub fn get_resolved(&self, name: &str) -> Option<(EnvironmentScope, &ShellVariable)> {
-        match self.resolve_nameref(name) {
-            Ok(NamerefTarget::Variable(target)) => self.get(target),
-            _ => None,
+        // shill: fast path when `name` is not a nameref (avoids String alloc + second lookup).
+        match self.get(name) {
+            Some((scope, var)) if !var.is_treated_as_nameref() => Some((scope, var)),
+            None => None,
+            Some(_) => match self.resolve_nameref(name) {
+                Ok(NamerefTarget::Variable(target)) => self.get(target),
+                _ => None,
+            },
         }
     }
 
@@ -300,12 +309,24 @@ impl ShellEnvironment {
         shell: &Shell<SE>,
     ) -> Option<Cow<'_, str>> {
         // sill: through namerefs.
-        match self.resolve_nameref(name.as_ref()).ok()? {
-            NamerefTarget::Variable(target) => self.get(target).map(|(_, v)| v.value().to_cow_str(shell)),
-            NamerefTarget::Element { name, index } => {
-                let (_, var) = self.get(name)?;
-                var.value().get_at(&index, shell).ok().flatten().map(|v| Cow::Owned(v.into_owned()))
-            }
+        // shill: fast path when `name` is not a nameref (zero allocation, single lookup).
+        let name = name.as_ref();
+        match self.get(name) {
+            Some((_, var)) if !var.is_treated_as_nameref() => Some(var.value().to_cow_str(shell)),
+            None => None,
+            Some(_) => match self.resolve_nameref(name).ok()? {
+                NamerefTarget::Variable(target) => {
+                    self.get(target).map(|(_, v)| v.value().to_cow_str(shell))
+                }
+                NamerefTarget::Element { name, index } => {
+                    let (_, var) = self.get(name)?;
+                    var.value()
+                        .get_at(&index, shell)
+                        .ok()
+                        .flatten()
+                        .map(|v| Cow::Owned(v.into_owned()))
+                }
+            },
         }
     }
 
@@ -317,11 +338,19 @@ impl ShellEnvironment {
     pub fn is_set<S: AsRef<str>>(&self, name: S) -> bool {
         // sill: through namerefs. One to an array element is looked up by its whole target
         // (`arr[1]`) as a name, as bash does, which is never set.
-        match self.resolve_nameref(name.as_ref()) {
-            Ok(NamerefTarget::Variable(n)) => self
-                .get(n)
-                .is_some_and(|(_, var)| !matches!(var.value(), ShellValue::Unset(_))),
-            Ok(NamerefTarget::Element { .. }) | Err(_) => false,
+        // shill: fast path when `name` is not a nameref (zero allocation, single lookup).
+        let name = name.as_ref();
+        match self.get(name) {
+            Some((_, var)) if !var.is_treated_as_nameref() => {
+                !matches!(var.value(), ShellValue::Unset(_))
+            }
+            None => false,
+            Some(_) => match self.resolve_nameref(name) {
+                Ok(NamerefTarget::Variable(n)) => self
+                    .get(n)
+                    .is_some_and(|(_, var)| !matches!(var.value(), ShellValue::Unset(_))),
+                Ok(NamerefTarget::Element { .. }) | Err(_) => false,
+            },
         }
     }
 

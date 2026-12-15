@@ -52,7 +52,7 @@ struct NetFilter {
 }
 
 const SUPPORTED: &str =
-    "sill's lsof supports FILE..., +D DIR, -i [46][TCP|UDP][:PORT[-PORT]], -sTCP:STATE and -t";
+    "shill's lsof supports FILE..., +D DIR, -i [46][TCP|UDP][:PORT[-PORT]], -sTCP:STATE and -t";
 
 fn parse_net_spec(spec: &str) -> Result<NetFilter, String> {
     let mut f = NetFilter::default();

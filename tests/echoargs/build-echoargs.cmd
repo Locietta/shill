@@ -5,7 +5,7 @@ rem vswhere's output goes through a temp file, not `for /f`: cmd's quote-strippi
 rem rules break a quoted command whose path contains "(x86)".
 setlocal
 set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
-set "TMPOUT=%TEMP%\sill-vsinstall-%RANDOM%.txt"
+set "TMPOUT=%TEMP%\shill-vsinstall-%RANDOM%.txt"
 "%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath -utf8 > "%TMPOUT%" || exit /b 1
 set /p VSINSTALL=<"%TMPOUT%"
 del "%TMPOUT%"

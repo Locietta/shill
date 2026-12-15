@@ -1,6 +1,7 @@
 //! The builtins registered with a shell.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::Registration;
 use crate::extensions;
@@ -15,7 +16,9 @@ use crate::extensions;
 /// change the other.
 #[derive(Clone, Default)]
 pub struct Registry<SE: extensions::ShellExtensions> {
-    registrations: HashMap<String, Registration<SE>>,
+    // shill: copy-on-write Arc so Shell::clone() (pipelines, subshells, isolated MCP runs)
+    // is O(1) instead of deep-cloning ~155 String keys and Registration entries.
+    registrations: Arc<HashMap<String, Registration<SE>>>,
 }
 
 impl<SE: extensions::ShellExtensions> Registry<SE> {
@@ -36,7 +39,10 @@ impl<SE: extensions::ShellExtensions> Registry<SE> {
     ///
     /// * `name` - The builtin's name.
     pub fn get_mut(&mut self, name: &str) -> Option<&mut Registration<SE>> {
-        self.registrations.get_mut(name)
+        if !self.registrations.contains_key(name) {
+            return None;
+        }
+        Arc::make_mut(&mut self.registrations).get_mut(name)
     }
 
     /// Registers a builtin under `name`, replacing any registered under it.
@@ -50,7 +56,7 @@ impl<SE: extensions::ShellExtensions> Registry<SE> {
     /// * `name` - The builtin's name.
     /// * `registration` - The builtin's registration.
     pub fn register(&mut self, name: impl Into<String>, registration: Registration<SE>) {
-        self.registrations.insert(name.into(), registration);
+        Arc::make_mut(&mut self.registrations).insert(name.into(), registration);
     }
 
     /// Registers a builtin under `name` unless one is registered under it
@@ -61,8 +67,12 @@ impl<SE: extensions::ShellExtensions> Registry<SE> {
     /// * `name` - The builtin's name.
     /// * `registration` - The builtin's registration.
     pub fn register_if_absent(&mut self, name: impl Into<String>, registration: Registration<SE>) {
-        self.registrations
-            .entry(name.into())
+        let name = name.into();
+        if self.registrations.contains_key(&name) {
+            return;
+        }
+        Arc::make_mut(&mut self.registrations)
+            .entry(name)
             .or_insert(registration);
     }
 

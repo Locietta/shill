@@ -482,10 +482,10 @@ impl Display for UIoError {
 /// assert_eq!(strip_errno(&err), "custom failure");
 /// ```
 pub fn strip_errno(err: &std::io::Error) -> String {
-    // sill: a common Windows error in POSIX wording, not Windows' own sentence in the
-    // user's language (crates/sill-errno).
+    // shill: a common Windows error in POSIX wording, not Windows' own sentence in the
+    // user's language (crates/shill-errno).
     #[cfg(windows)]
-    if let Some(text) = err.raw_os_error().and_then(sill_errno::posix_message) {
+    if let Some(text) = err.raw_os_error().and_then(shill_errno::posix_message) {
         return text.to_owned();
     }
     let mut msg = err.to_string();

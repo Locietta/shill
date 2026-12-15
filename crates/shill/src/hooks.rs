@@ -10,7 +10,7 @@
 //! Antigravity can inject completed background job notifications with zero
 //! polling and zero KV-cache churn on idle turns.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -27,6 +27,7 @@ const DEFAULT_STOP_WAIT_SECS: u64 = 240;
 const MAX_COMPLETED_KEPT: usize = 64;
 const MAX_CURSOR_IDS: usize = 256;
 const CURSOR_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+const UNREADABLE_PID_MAX_AGE_SECS: u64 = 24 * 60 * 60;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -67,6 +68,8 @@ pub(crate) struct CompletedJobRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ServerSnapshot {
     server_pid: u32,
+    #[serde(default)]
+    server_started_100ns: Option<u64>,
     cwd: String,
     active: Vec<ActiveJobRecord>,
     completed: Vec<CompletedJobRecord>,
@@ -103,25 +106,46 @@ pub(crate) fn unix_ms_now() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-fn path_matches(job_cwd: &str, normalized_targets: &[String]) -> bool {
+fn is_root_path(p: &str) -> bool {
+    if p == "/" {
+        return true;
+    }
+    let b = p.as_bytes();
+    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn path_matches_cached(
+    job_cwd: &str,
+    normalized_targets: &[String],
+    norm_cache: &mut HashMap<String, String>,
+) -> bool {
     if normalized_targets.is_empty() {
         return true;
     }
     if job_cwd.trim().is_empty() {
         return true;
     }
-    let jc = normalize_path(Path::new(job_cwd));
+    let jc = norm_cache
+        .entry(job_cwd.to_owned())
+        .or_insert_with(|| normalize_path(Path::new(job_cwd)));
     if jc.is_empty() {
         return true;
     }
+    let jc = jc.as_str();
     normalized_targets.iter().any(|tc| {
         if tc.is_empty() {
             return false;
         }
         jc == *tc
-            || (tc != "/" && jc.starts_with(&format!("{tc}/")))
-            || (jc != "/" && tc.starts_with(&format!("{jc}/")))
+            || (!is_root_path(tc) && jc.starts_with(&format!("{tc}/")))
+            || (!is_root_path(jc) && tc.starts_with(&format!("{jc}/")))
     })
+}
+
+#[cfg(test)]
+fn path_matches(job_cwd: &str, normalized_targets: &[String]) -> bool {
+    let mut cache = HashMap::new();
+    path_matches_cached(job_cwd, normalized_targets, &mut cache)
 }
 
 fn fnv1a_hex(s: &str) -> String {
@@ -134,8 +158,44 @@ fn fnv1a_hex(s: &str) -> String {
 }
 
 #[cfg(windows)]
-fn pid_alive(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::CloseHandle;
+unsafe fn process_start_100ns(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+    let mut created = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: caller provides a valid process handle; output pointers are valid stack locals.
+    let ok = unsafe {
+        GetProcessTimes(
+            handle,
+            &raw mut created,
+            &raw mut exit,
+            &raw mut kernel,
+            &raw mut user,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+#[cfg(windows)]
+fn current_process_start_100ns() -> Option<u64> {
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: GetCurrentProcess returns a valid pseudo-handle that does not need to be closed.
+    unsafe { process_start_100ns(GetCurrentProcess()) }
+}
+
+#[cfg(not(windows))]
+const fn current_process_start_100ns() -> Option<u64> {
+    None
+}
+
+#[cfg(windows)]
+fn pid_alive_with_start(pid: u32, expected_start: Option<u64>, allow_access_denied: bool) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError};
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
@@ -147,17 +207,42 @@ fn pid_alive(pid: u32) -> bool {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
-            return false;
+            // An elevated/protected process refuses OpenProcess with ERROR_ACCESS_DENIED;
+            // treat as alive only while the spool file is still fresh to prevent permanent
+            // zombie spools if a protected process later reuses an old PID.
+            return allow_access_denied && GetLastError() == ERROR_ACCESS_DENIED;
         }
         let mut code: u32 = 0;
-        let ok = GetExitCodeProcess(h, &raw mut code) != 0 && code == STILL_ACTIVE;
+        let alive = GetExitCodeProcess(h, &raw mut code) != 0 && code == STILL_ACTIVE;
+        let start_matches = if alive {
+            match expected_start {
+                Some(expected) => process_start_100ns(h).is_none_or(|actual| actual == expected),
+                None => true,
+            }
+        } else {
+            false
+        };
         CloseHandle(h);
-        ok
+        alive && start_matches
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn pid_alive(pid: u32) -> bool {
+    pid_alive_with_start(pid, None, true)
+}
+
 #[cfg(not(windows))]
-fn pid_alive(pid: u32) -> bool {
+fn pid_alive_with_start(
+    pid: u32,
+    _expected_start: Option<u64>,
+    _allow_access_denied: bool,
+) -> bool {
+    pid_alive(pid)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
@@ -181,16 +266,32 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T) {
     }
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
-    if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, path).is_err() {
-        let _ = std::fs::write(path, &bytes);
+    if std::fs::write(&tmp, &bytes).is_err() {
         let _ = std::fs::remove_file(&tmp);
+        return;
     }
+    // Retry rename briefly if a concurrent hook reader holds a transient sharing lock on Windows;
+    // never fall back to a non-atomic truncating write that exposes partial JSON.
+    for attempt in 0..8 {
+        if std::fs::rename(&tmp, path).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1 << attempt.min(3)));
+    }
+    let _ = std::fs::remove_file(&tmp);
+}
+
+struct SpoolState {
+    snapshot: ServerSnapshot,
+    /// Job IDs already acknowledged or killed (prevents out-of-order `record_completed` from
+    /// republishing an unacknowledged event after a concurrent `bash_wait`/`bash_output`/`bash_kill`).
+    acked_ids: HashSet<u32>,
 }
 
 /// Per-server spool writer owned by `mcp::Server`.
 pub(crate) struct Spool {
     path: PathBuf,
-    state: Mutex<ServerSnapshot>,
+    state: Mutex<SpoolState>,
 }
 
 impl Spool {
@@ -199,37 +300,50 @@ impl Spool {
         let path = dir.join(format!("server-{pid}.json"));
         let snap = ServerSnapshot {
             server_pid: pid,
+            server_started_100ns: current_process_start_100ns(),
             cwd: display_path(cwd),
             active: Vec::new(),
             completed: Vec::new(),
         };
         let spool = Self {
             path,
-            state: Mutex::new(snap),
+            state: Mutex::new(SpoolState {
+                snapshot: snap,
+                acked_ids: HashSet::new(),
+            }),
         };
         spool.flush();
         spool
     }
 
     pub(crate) fn set_cwd(&self, cwd: &Path) {
+        let formatted = display_path(cwd);
         let mut guard = lock_unpoisoned(&self.state);
-        guard.cwd = display_path(cwd);
-        atomic_write_json(&self.path, &*guard);
+        if guard.snapshot.cwd == formatted {
+            return;
+        }
+        guard.snapshot.cwd = formatted;
+        atomic_write_json(&self.path, &guard.snapshot);
     }
 
     pub(crate) fn record_started(&self, record: ActiveJobRecord) {
         let mut guard = lock_unpoisoned(&self.state);
-        guard.active.retain(|j| j.id != record.id);
-        guard.active.push(record);
-        atomic_write_json(&self.path, &*guard);
+        guard.acked_ids.remove(&record.id);
+        guard.snapshot.active.retain(|j| j.id != record.id);
+        guard.snapshot.active.push(record);
+        atomic_write_json(&self.path, &guard.snapshot);
     }
 
     pub(crate) fn record_completed(&self, input: CompletedJobInput) {
         let mut guard = lock_unpoisoned(&self.state);
-        guard.active.retain(|j| j.id != input.id);
+        guard.snapshot.active.retain(|j| j.id != input.id);
         let finished_unix_ms = unix_ms_now();
-        let event_id = format!("{}-{}-{finished_unix_ms}", guard.server_pid, input.id);
-        guard.completed.push(CompletedJobRecord {
+        let event_id = format!(
+            "{}-{}-{finished_unix_ms}",
+            guard.snapshot.server_pid, input.id
+        );
+        let already_acked = guard.acked_ids.contains(&input.id);
+        guard.snapshot.completed.push(CompletedJobRecord {
             event_id,
             id: input.id,
             command: input.command,
@@ -239,37 +353,58 @@ impl Spool {
             duration_ms: input.duration_ms,
             output_tail: input.output_tail,
             finished_unix_ms,
-            acked: false,
+            acked: already_acked,
         });
-        if guard.completed.len() > MAX_COMPLETED_KEPT {
-            let drain = guard.completed.len() - MAX_COMPLETED_KEPT;
-            guard.completed.drain(..drain);
+        if guard.snapshot.completed.len() > MAX_COMPLETED_KEPT {
+            let drain = guard.snapshot.completed.len() - MAX_COMPLETED_KEPT;
+            guard.snapshot.completed.drain(..drain);
         }
-        atomic_write_json(&self.path, &*guard);
+        if guard.acked_ids.len() > 512 {
+            let keep: HashSet<u32> = guard
+                .snapshot
+                .active
+                .iter()
+                .map(|j| j.id)
+                .chain(guard.snapshot.completed.iter().map(|c| c.id))
+                .collect();
+            guard.acked_ids.retain(|id| keep.contains(id));
+        }
+        atomic_write_json(&self.path, &guard.snapshot);
     }
 
     pub(crate) fn record_killed(&self, id: u32) {
         let mut guard = lock_unpoisoned(&self.state);
-        guard.active.retain(|j| j.id != id);
-        for item in &mut guard.completed {
+        guard.acked_ids.insert(id);
+        guard.snapshot.active.retain(|j| j.id != id);
+        for item in &mut guard.snapshot.completed {
             if item.id == id {
                 item.acked = true;
             }
         }
-        atomic_write_json(&self.path, &*guard);
+        atomic_write_json(&self.path, &guard.snapshot);
     }
 
     pub(crate) fn ack_job(&self, id: u32) {
+        self.ack_jobs(&[id]);
+    }
+
+    pub(crate) fn ack_jobs(&self, ids: &[u32]) {
+        if ids.is_empty() {
+            return;
+        }
         let mut guard = lock_unpoisoned(&self.state);
+        for &id in ids {
+            guard.acked_ids.insert(id);
+        }
         let mut changed = false;
-        for item in &mut guard.completed {
-            if item.id == id && !item.acked {
+        for item in &mut guard.snapshot.completed {
+            if ids.contains(&item.id) && !item.acked {
                 item.acked = true;
                 changed = true;
             }
         }
         if changed {
-            atomic_write_json(&self.path, &*guard);
+            atomic_write_json(&self.path, &guard.snapshot);
         }
     }
 
@@ -279,7 +414,7 @@ impl Spool {
 
     fn flush(&self) {
         let guard = lock_unpoisoned(&self.state);
-        atomic_write_json(&self.path, &*guard);
+        atomic_write_json(&self.path, &guard.snapshot);
     }
 }
 
@@ -317,10 +452,22 @@ fn prune_stale_cursor(path: &Path, now: SystemTime, ttl: Duration) {
     }
 }
 
+fn is_spool_file_fresh(path: &Path, now: SystemTime, max_age: Duration) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return true;
+    };
+    !now.duration_since(modified).is_ok_and(|age| age > max_age)
+}
+
 fn collect_live_state(
     dir: &Path,
     normalized_targets: &[String],
     delivered: &HashSet<String>,
+    prune_cursors: bool,
+    norm_cache: &mut HashMap<String, String>,
 ) -> (Vec<ActiveJobRecord>, Vec<CompletedJobRecord>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return (Vec::new(), Vec::new());
@@ -339,7 +486,9 @@ fn collect_live_state(
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
         {
-            prune_stale_cursor(&path, now, cursor_ttl);
+            if prune_cursors {
+                prune_stale_cursor(&path, now, cursor_ttl);
+            }
             continue;
         }
         if !name.starts_with("server-")
@@ -355,7 +504,9 @@ fn collect_live_state(
         let Ok(snap) = serde_json::from_slice::<ServerSnapshot>(&bytes) else {
             continue;
         };
-        if !pid_alive(snap.server_pid) {
+        let fresh_file =
+            is_spool_file_fresh(&path, now, Duration::from_secs(UNREADABLE_PID_MAX_AGE_SECS));
+        if !pid_alive_with_start(snap.server_pid, snap.server_started_100ns, fresh_file) {
             let _ = std::fs::remove_file(&path);
             continue;
         }
@@ -365,7 +516,7 @@ fn collect_live_state(
             } else {
                 &job.cwd
             };
-            if !job.is_daemon && path_matches(cwd, normalized_targets) {
+            if !job.is_daemon && path_matches_cached(cwd, normalized_targets, norm_cache) {
                 active.push(job);
             }
         }
@@ -377,7 +528,7 @@ fn collect_live_state(
             };
             if !ev.acked
                 && !delivered.contains(&ev.event_id)
-                && path_matches(cwd, normalized_targets)
+                && path_matches_cached(cwd, normalized_targets, norm_cache)
             {
                 completed.push(ev);
             }
@@ -430,10 +581,18 @@ fn poll_and_deliver(
     dir: &Path,
     conv_id: &str,
     normalized_targets: &[String],
+    prune_cursors: bool,
+    norm_cache: &mut HashMap<String, String>,
 ) -> (Vec<ActiveJobRecord>, Option<String>) {
     let (cursor_path, mut cursor) = load_cursor(dir, conv_id);
     let delivered: HashSet<String> = cursor.delivered.iter().cloned().collect();
-    let (active, completed) = collect_live_state(dir, normalized_targets, &delivered);
+    let (active, completed) = collect_live_state(
+        dir,
+        normalized_targets,
+        &delivered,
+        prune_cursors,
+        norm_cache,
+    );
     if completed.is_empty() {
         return (active, None);
     }
@@ -446,7 +605,10 @@ fn poll_and_deliver(
 
 fn handle_pre_invocation(dir: &Path, input: &HookInput) -> serde_json::Value {
     let targets = normalized_target_paths(input);
-    let (_active, Some(msg)) = poll_and_deliver(dir, &input.conversation_id, &targets) else {
+    let mut norm_cache = HashMap::new();
+    let (_active, Some(msg)) =
+        poll_and_deliver(dir, &input.conversation_id, &targets, true, &mut norm_cache)
+    else {
         return serde_json::json!({});
     };
     serde_json::json!({
@@ -460,24 +622,105 @@ fn handle_pre_invocation(dir: &Path, input: &HookInput) -> serde_json::Value {
     })
 }
 
+#[cfg(windows)]
+struct DirChangeWatcher(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl DirChangeWatcher {
+    fn open(dir: &Path) -> Option<Self> {
+        use std::os::windows::ffi::OsStrExt as _;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+            FindFirstChangeNotificationW,
+        };
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: valid NUL-terminated path; returned handle checked against INVALID_HANDLE_VALUE.
+        let h = unsafe {
+            FindFirstChangeNotificationW(
+                wide.as_ptr(),
+                0,
+                FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
+            )
+        };
+        if h == INVALID_HANDLE_VALUE || h.is_null() {
+            None
+        } else {
+            Some(Self(h))
+        }
+    }
+
+    fn wait(&self, max_wait: Duration) {
+        use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::Storage::FileSystem::FindNextChangeNotification;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        let ms = u32::try_from(max_wait.as_millis().min(2000))
+            .unwrap_or(2000)
+            .max(1);
+        // SAFETY: valid change-notification handle.
+        let res = unsafe { WaitForSingleObject(self.0, ms) };
+        if res == WAIT_OBJECT_0 {
+            // SAFETY: valid change-notification handle.
+            let rearmed = unsafe { FindNextChangeNotification(self.0) != 0 };
+            if !rearmed {
+                std::thread::sleep(Duration::from_millis(150).min(max_wait));
+            }
+        } else if res != WAIT_TIMEOUT {
+            // Avoid tight-spinning if WaitForSingleObject fails.
+            std::thread::sleep(Duration::from_millis(150).min(max_wait));
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DirChangeWatcher {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Storage::FileSystem::FindCloseChangeNotification;
+        // SAFETY: handle owned by this watcher.
+        unsafe {
+            let _ = FindCloseChangeNotification(self.0);
+        }
+    }
+}
+
 fn handle_stop(dir: &Path, input: &HookInput, wait_secs: u64) -> serde_json::Value {
     if !input.termination_reason.is_empty() && input.termination_reason != "NO_TOOL_CALL" {
         return serde_json::json!({});
     }
     let targets = normalized_target_paths(input);
     let deadline = Instant::now() + Duration::from_secs(wait_secs);
+    let mut norm_cache = HashMap::new();
+    let mut first = true;
+    #[cfg(windows)]
+    let watcher = DirChangeWatcher::open(dir);
+
     loop {
-        let (active, notice) = poll_and_deliver(dir, &input.conversation_id, &targets);
+        let (active, notice) = poll_and_deliver(
+            dir,
+            &input.conversation_id,
+            &targets,
+            first,
+            &mut norm_cache,
+        );
+        first = false;
         if let Some(reason) = notice {
             return serde_json::json!({
                 "decision": "continue",
                 "reason": reason
             });
         }
-        if active.is_empty() || Instant::now() >= deadline {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return serde_json::json!({});
+        };
+        if active.is_empty() {
             return serde_json::json!({});
         }
-        std::thread::sleep(Duration::from_millis(150));
+        #[cfg(windows)]
+        if let Some(ref w) = watcher {
+            w.wait(remaining);
+            continue;
+        }
+        std::thread::sleep(Duration::from_millis(150).min(remaining));
     }
 }
 
@@ -671,6 +914,13 @@ mod tests {
         assert!(path_matches("/fake/workspace/project/sub", &targets));
         assert!(path_matches("/fake/workspace", &targets));
         assert!(!path_matches("/fake/workspace/project-other", &targets));
+
+        // Windows drive roots (e.g. C:/ -> "c:") must not match every workspace on that drive.
+        assert!(is_root_path("/"));
+        assert!(is_root_path("c:"));
+        assert!(!is_root_path("c:/work"));
+        let win_targets = vec!["c:/work/repo".to_owned()];
+        assert!(!path_matches("c:/", &win_targets));
     }
 
     #[test]
@@ -716,5 +966,51 @@ mod tests {
         prune_stale_cursor(&fresh, SystemTime::now(), Duration::from_secs(3600));
         assert!(fresh.exists(), "fresh cursor should stay");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_backwards_compat_and_pid_reuse_detection() {
+        // Legacy snapshots without `server_started_100ns` must still deserialize cleanly.
+        let legacy: ServerSnapshot = serde_json::from_str(
+            r#"{"server_pid":1234,"cwd":"C:/work","active":[],"completed":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.server_pid, 1234);
+        assert_eq!(legacy.server_started_100ns, None);
+
+        #[cfg(windows)]
+        {
+            let dir = temp_events_dir("pid-reuse");
+            let pid = std::process::id();
+            let actual = current_process_start_100ns().expect("current process start time");
+            assert!(actual > 0);
+            assert!(pid_alive_with_start(pid, Some(actual), true));
+            assert!(!pid_alive_with_start(
+                pid,
+                Some(actual.wrapping_sub(1)),
+                true
+            ));
+
+            // A spool file claiming our PID with a mismatched creation time is treated as stale
+            // and cleaned up during collection.
+            let stale_spool = dir.join(format!("server-{pid}.json"));
+            let snap = ServerSnapshot {
+                server_pid: pid,
+                server_started_100ns: Some(actual.wrapping_sub(1)),
+                cwd: display_path(&dir),
+                active: Vec::new(),
+                completed: Vec::new(),
+            };
+            atomic_write_json(&stale_spool, &snap);
+            assert!(stale_spool.exists());
+
+            let mut cache = HashMap::new();
+            let _ = collect_live_state(&dir, &[], &HashSet::new(), false, &mut cache);
+            assert!(
+                !stale_spool.exists(),
+                "stale spool with mismatched process start time should be removed"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

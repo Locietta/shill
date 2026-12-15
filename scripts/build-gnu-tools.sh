@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Cross-builds GNU grep, sed, diffutils and make for Windows with mingw-w64 (static, no
-# NLS), for dist/sill/tools. busybox's grep lacks --include/--exclude and its diff --exclude,
+# NLS), for dist/shill/tools. busybox's grep lacks --include/--exclude and its diff --exclude,
 # which agents use constantly, and GNU is the reference behaviour. third_party/gnu-tools/shim.c turns off the C
 # runtime's wildcard expansion and text mode.
 #
@@ -58,9 +58,9 @@ build sed 4.10 b8e72182b2ec96a3574e2998c47b7aaa64cc20ce000d8e9ac313cc07cecf28c7 
 build diffutils 3.12 7c8b7f9fc8609141fdea9cece85249d308624391ff61dedaf528fcb337727dfd \
     "gl_cv_func_strcasecmp_works=yes" src/diff.exe src/cmp.exe src/diff3.exe src/sdiff.exe
 # GNU make: Unix Makefiles are common in repos and Windows has no make. On Windows it runs
-# recipes with the sh.exe on PATH, which in the package is sill. make 4.4.1's K&R-style
+# recipes with the sh.exe on PATH, which in the package is shill. make 4.4.1's K&R-style
 # declarations need pre-C23 (GCC 15 defaults to C23); it ships no .tar.xz. The patch keeps
-# a shell path with a space in it (sill under C:/Users/Jane Doe/...) one word: make split
+# a shell path with a space in it (shill under C:/Users/Jane Doe/...) one word: make split
 # it, and every recipe failed with "CreateProcess(C:/Users/Jane, ...) failed" (e=193).
 TARBALL_EXT=tar.gz EXTRA_CFLAGS=-std=gnu17 PATCHES=make-shell-with-spaces.patch \
 build make 4.4.1 dd16fb1d67bfab79a72f5e8390735c49e3e8e70b4945a15ab1f81ddb78658fb3 \

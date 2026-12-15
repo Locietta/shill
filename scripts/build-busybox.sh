@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Builds sill's busybox-w32 (the native tools in dist/sill/tools) on Linux with mingw-w64.
+# Builds shill's busybox-w32 (the native tools in dist/shill/tools) on Linux with mingw-w64.
 #
 # Upstream busybox-w32 at the FRP-6075 release commit, plus two changes:
-#   - third_party/busybox-w32/sill.patch: sed keeps CR (GNU behaviour); upstream strips
+#   - third_party/busybox-w32/shill.patch: sed keeps CR (GNU behaviour); upstream strips
 #     it unless -b, so `sed -i` turned CRLF files into LF.
 #   - CONFIG_GLOBBING off: the C runtime would expand wildcards in each tool's own
 #     command line, even quoted ones, so `find -name '*.txt'` got file names. The shell
@@ -21,7 +21,7 @@ src=$work/busybox-w32
 git init -q "$src"
 git -C "$src" fetch -q --depth 1 https://github.com/rmyorston/busybox-w32.git "$rev"
 git -C "$src" checkout -q FETCH_HEAD
-git -C "$src" apply "$here/third_party/busybox-w32/sill.patch"
+git -C "$src" apply "$here/third_party/busybox-w32/shill.patch"
 
 cd "$src"
 make -s mingw64u_defconfig

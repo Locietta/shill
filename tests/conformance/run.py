@@ -6,9 +6,9 @@ stderr piped, in a fresh directory holding the case's files. The environment is 
 runner's own, minus Python's UTF-8 switches (they would hide what the shell itself does).
 
 Usage (on Windows):
-  python run.py --shell sill=C:\\...\\bash.exe --shell gitbash=... --echoargs echoargs.exe
+  python run.py --shell shill=C:\\...\\bash.exe --shell gitbash=... --echoargs echoargs.exe
                 --out results.json --report report.md [--only ID ...]
-                [--mcp sill-mcp=C:\\...\\bash.exe]
+                [--mcp shill-mcp=C:\\...\\bash.exe]
 
 --mcp runs each case through that shell's MCP server (`bash.exe --mcp`, started detached
 in the case's directory, as an MCP client starts it): the script goes to its `bash` tool,
@@ -41,7 +41,7 @@ CATEGORY_TITLES = {
     "argv": "Arguments to native programs", "paths": "Paths", "encoding": "Encoding",
     "crlf": "Line endings and bytes", "process": "Processes", "limits": "Size limits",
     "scripts": "Running scripts", "tools": "Tools agents use", "files": "Files",
-    "interactive": "Programs that prompt", "alike": "Look-alikes (sill's rules don't fire)",
+    "interactive": "Programs that prompt", "alike": "Look-alikes (shill's rules don't fire)",
     "errors": "Errors and identity",
 }
 

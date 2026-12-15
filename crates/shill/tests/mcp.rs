@@ -186,12 +186,12 @@ fn lists_four_tools_with_plain_schemas() {
 fn directory_and_exports_carry_over() {
     let dir = TempDir::new("state");
     let mut c = Client::start(dir.path());
-    let r = c.bash("mkdir -p sub && cd sub && export SILL_T=kept && LOCAL_T=1");
+    let r = c.bash("mkdir -p sub && cd sub && export SHILL_T=kept && LOCAL_T=1");
     assert!(
         r.contains("--- exit 0 · cwd ") && r.contains("/sub · "),
         "{r}"
     );
-    let r = c.bash("echo \"[$(basename \"$PWD\")] [$SILL_T] [${LOCAL_T-unset}]\"");
+    let r = c.bash("echo \"[$(basename \"$PWD\")] [$SHILL_T] [${LOCAL_T-unset}]\"");
     assert!(r.starts_with("[sub] [kept] [unset]\n"), "{r}");
     // However the command ends.
     let r = c.bash("cd .. && exit 3");
@@ -199,18 +199,18 @@ fn directory_and_exports_carry_over() {
         r.contains("--- exit 3 · cwd ") && !r.contains("/sub · "),
         "{r}"
     );
-    let r = c.bash("unset SILL_T; echo out; echo err >&2");
+    let r = c.bash("unset SHILL_T; echo out; echo err >&2");
     assert!(r.starts_with("out\n--- stderr ---\nerr\n--- exit 0"), "{r}");
-    assert!(c.bash("echo \"[${SILL_T-gone}]\"").starts_with("[gone]"));
+    assert!(c.bash("echo \"[${SHILL_T-gone}]\"").starts_with("[gone]"));
 }
 
 #[test]
 fn a_commands_own_exit_trap_doesnt_lose_the_state() {
     let dir = TempDir::new("trap");
     let mut c = Client::start(dir.path());
-    let r = c.bash("mkdir -p build && cd build && export SILL_T=kept; tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT");
+    let r = c.bash("mkdir -p build && cd build && export SHILL_T=kept; tmp=$(mktemp -d); trap 'rm -rf \"$tmp\"' EXIT");
     assert!(r.contains("/build · "), "{r}");
-    let r = c.bash("echo \"[$(basename \"$PWD\")] [$SILL_T]\"");
+    let r = c.bash("echo \"[$(basename \"$PWD\")] [$SHILL_T]\"");
     assert!(r.starts_with("[build] [kept]\n"), "{r}");
 }
 
@@ -658,4 +658,564 @@ fn hook_cli_delivers_completion_from_live_mcp_server() {
     let pre_out = pre.wait_with_output().unwrap();
     let pv: Value = serde_json::from_slice(&pre_out.stdout).unwrap();
     assert_eq!(pv, json!({}), "{pv}");
+}
+
+#[test]
+fn mcp_2026_discover_with_pipelined_notification_before_tools_list() {
+    // Reproduces Antigravity ACP (v1.5.30) cold-boot MCP 2026-07-28 sequence:
+    // client pipelines `server/discover` and `notifications/roots/list_changed`
+    // before sending `tools/list`. Under rmcp 3.7 this aborted startup with
+    // `ExpectedInitializeRequest` and exit code 1.
+    let dir = TempDir::new("discover-notif");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bash"))
+        .arg("--mcp")
+        .current_dir(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start bash --mcp");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let meta = json!({
+        "io.modelcontextprotocol/clientCapabilities": {
+            "elicitation": {"form": {}, "url": {}},
+            "roots": {"listChanged": true}
+        },
+        "io.modelcontextprotocol/clientInfo": {
+            "name": "antigravity-client",
+            "version": "v1.0.0"
+        },
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28"
+    });
+
+    // Pipeline `server/discover` and `notifications/roots/list_changed` in one write,
+    // matching what antigravity-acp sends on cold boot.
+    let discover = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "server/discover",
+        "params": {"_meta": meta}
+    });
+    let roots_changed = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/roots/list_changed",
+        "params": {}
+    });
+    write!(stdin, "{discover}\n{roots_changed}\n").unwrap();
+    stdin.flush().unwrap();
+
+    let mut line = String::new();
+    assert!(
+        stdout.read_line(&mut line).unwrap() > 0,
+        "server closed before server/discover response"
+    );
+    let discover_resp: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(discover_resp["id"], 1, "{discover_resp}");
+    assert!(discover_resp.get("error").is_none(), "{discover_resp}");
+    assert_eq!(
+        discover_resp["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "shill"
+    );
+
+    // Follow with `tools/list` carrying inline 2026-07-28 metadata.
+    let list_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/list",
+        "params": {"_meta": meta}
+    });
+    writeln!(stdin, "{list_req}").unwrap();
+    stdin.flush().unwrap();
+
+    line.clear();
+    assert!(
+        stdout.read_line(&mut line).unwrap() > 0,
+        "server closed before tools/list response"
+    );
+    let list_resp: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(list_resp["id"], 2, "{list_resp}");
+    assert!(list_resp.get("error").is_none(), "{list_resp}");
+    let mut names: Vec<_> = list_resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["bash", "bash_kill", "bash_output", "bash_wait"]);
+
+    // Verify a tool call also works cleanly under the 2026-07-28 inline-metadata lifecycle.
+    let call_req = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "bash",
+            "arguments": {"command": "echo discover_ok"},
+            "_meta": meta
+        }
+    });
+    writeln!(stdin, "{call_req}").unwrap();
+    stdin.flush().unwrap();
+
+    line.clear();
+    assert!(
+        stdout.read_line(&mut line).unwrap() > 0,
+        "server closed before tools/call response"
+    );
+    let call_resp: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(call_resp["id"], 3, "{call_resp}");
+    assert!(call_resp.get("error").is_none(), "{call_resp}");
+    let text: String = call_resp["result"]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["text"].as_str())
+        .collect();
+    assert!(text.starts_with("discover_ok\n"), "{text}");
+
+    // Closing stdin cleanly exits with status 0.
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "expected clean exit, got {:?}; stderr: {stderr}",
+        output.status
+    );
+}
+
+#[test]
+fn pre_initialize_notification_does_not_abort_legacy_handshake() {
+    let dir = TempDir::new("pre-init-notif");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_bash"))
+        .arg("--mcp")
+        .current_dir(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start bash --mcp");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let notif = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/roots/list_changed",
+        "params": {}
+    });
+    let init = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1"}
+        }
+    });
+    write!(stdin, "{notif}\n{init}\n").unwrap();
+    stdin.flush().unwrap();
+
+    let mut line = String::new();
+    assert!(
+        stdout.read_line(&mut line).unwrap() > 0,
+        "server closed before initialize response"
+    );
+    let resp: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(resp["id"], 1, "{resp}");
+    assert_eq!(resp["result"]["serverInfo"]["name"], "shill");
+
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "expected clean exit, got {:?}; stderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn isolated_readonly_does_not_block_behind_stateful_writer() {
+    let dir = TempDir::new("mixed-rw");
+    let mut c = Client::start(dir.path());
+    // Warm up session and isolated workers first.
+    let _ = c.bash("export WARM=1");
+    let _ = c.bash("echo warm");
+
+    // Start a slow stateful writer (1.5s) and immediately fire a readonly call on the same MCP stream.
+    let writer_id = 100u64;
+    let reader_id = 101u64;
+    let started = Instant::now();
+    c.send(&json!({
+        "jsonrpc": "2.0",
+        "id": writer_id,
+        "method": "tools/call",
+        "params": {"name": "bash", "arguments": {"command": "sleep 1.2 && export DONE=1"}}
+    }));
+    c.send(&json!({
+        "jsonrpc": "2.0",
+        "id": reader_id,
+        "method": "tools/call",
+        "params": {"name": "bash", "arguments": {"command": "echo fast_read"}}
+    }));
+
+    let mut first_id = None;
+    let mut reader_ms = None;
+    for _ in 0..2 {
+        let mut line = String::new();
+        assert!(c.stdout.read_line(&mut line).unwrap() > 0);
+        let msg: Value = serde_json::from_str(&line).unwrap();
+        let id = msg["id"].as_u64().unwrap();
+        if first_id.is_none() {
+            first_id = Some(id);
+        }
+        if id == reader_id {
+            reader_ms = Some(started.elapsed());
+        }
+    }
+    assert_eq!(
+        first_id,
+        Some(reader_id),
+        "readonly call should finish before the 1.2s stateful writer"
+    );
+    assert!(
+        reader_ms.unwrap() < Duration::from_millis(800),
+        "readonly call should not block on stateful writer, took {:?}",
+        reader_ms.unwrap()
+    );
+}
+
+#[test]
+fn background_job_reports_exact_nonzero_exit_code() {
+    let dir = TempDir::new("bg-exit");
+    let mut c = Client::start(dir.path());
+    let (started, err) = c.call(
+        "bash",
+        &json!({"command": "echo failing; exit 7", "run_in_background": true}),
+    );
+    assert!(!err, "{started}");
+    let id = parse_job_id(&started, "background job ");
+    let (waited, err) = c.call("bash_wait", &json!({"ids": [id], "mode": "all"}));
+    assert!(!err, "{waited}");
+    assert!(
+        waited.contains("failing") && waited.contains("ended, exit 7"),
+        "expected exit 7 from background worker: {waited}"
+    );
+}
+
+#[test]
+fn worker_isolates_command_local_state_and_preserves_nameref_exports_and_extglob() {
+    let dir = TempDir::new("worker-isolation");
+    let mut c = Client::start(dir.path());
+
+    // 1. Nameref cleanup must not unset exported target; command-local set/readonly/IFS/trap/fd must not leak.
+    let r = c.bash(
+        "export KEEP=good; declare -n scratch=KEEP; set -- a b; readonly RO=1; unset IFS; \
+         trap 'export BLEED=1' ERR; echo ok > f.txt; exec 7<f.txt",
+    );
+    assert!(r.contains("--- exit 0"), "{r}");
+
+    let r = c.bash(
+        "RO=2; false; echo \"KEEP=${KEEP-gone} ARGC=$# RO=$RO BLEED=${BLEED-no} IFS_LEN=${#IFS}\"; \
+         if read -r -u 7 line 2>/dev/null; then echo fd7=open; else echo fd7=closed; fi",
+    );
+    assert!(
+        r.contains("KEEP=good ARGC=0 RO=2 BLEED=no IFS_LEN=3") && r.contains("fd7=closed"),
+        "{r}"
+    );
+
+    // 2. `shopt -u extglob` must persist across calls and isolated syncs.
+    let r = c.bash("shopt -u extglob");
+    assert!(r.contains("--- exit 0"), "{r}");
+    let r = c.bash("shopt -q extglob && echo on || echo off");
+    assert!(r.starts_with("off\n"), "{r}");
+    let (r, err) = c.call(
+        "bash",
+        &json!({"command": "shopt -q extglob && echo on || echo off", "cwd": dir.path().to_string_lossy()}),
+    );
+    assert!(!err && r.starts_with("off\n"), "{r}");
+
+    // 3. Multiline `$LINENO` tracking matches `-c`.
+    let r = c.bash("true\ntrue\necho line=$LINENO");
+    assert!(r.starts_with("line=3\n"), "{r}");
+}
+
+#[test]
+fn idle_workers_do_not_pin_directories_and_isolated_exec_is_top_level() {
+    let dir = TempDir::new("worker-pin-exec");
+    let mut c = Client::start(dir.path());
+
+    // Idle isolated workers must not pin `pin/sub` so `rm -rf pin` succeeds on Windows.
+    let r = c.bash("mkdir -p pin/sub && cd pin/sub");
+    assert!(r.contains("--- exit 0"), "{r}");
+    let r = c.bash("ls");
+    assert!(r.contains("--- exit 0"), "{r}");
+    let r = c.bash("cd ../.. && rm -rf pin");
+    assert!(
+        r.contains("--- exit 0"),
+        "rm -rf pin failed (dir pinned?): {r}"
+    );
+
+    // Isolated execution must run at top-level (BASH_SUBSHELL=0) so `exec` replaces cleanly.
+    #[cfg(windows)]
+    {
+        let (r, err) = c.call(
+            "bash",
+            &json!({
+                "command": "exec C:/Windows/System32/cmd.exe /d /c exit 23; exit 77",
+                "cwd": dir.path().to_string_lossy()
+            }),
+        );
+        assert!(
+            !err && r.contains("--- exit 23"),
+            "expected top-level exec exit 23: {r}"
+        );
+    }
+}
+
+#[test]
+fn bundled_fast_paths_and_shell_fixes_match_posix_and_gnu_semantics() {
+    let dir = TempDir::new("fast-compat");
+    let mut c = Client::start(dir.path());
+
+    // Non-ASCII and vertical-tab `wc -w`.
+    let r = c.bash("printf 'héllo wörld\\n' | wc -w");
+    assert!(r.starts_with("2\n"), "{r}");
+    let r = c.bash("printf 'a\\vb' | wc -w");
+    assert!(r.starts_with("2\n"), "{r}");
+
+    // Huge `seq | head -n 1` must stop immediately on broken pipe.
+    let t0 = Instant::now();
+    let r = c.bash("seq 1 300000000 | head -n 1");
+    assert!(r.starts_with("1\n"), "{r}");
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "seq | head took too long: {:?}",
+        t0.elapsed()
+    );
+
+    // `cat f >> f` must error instead of looping infinitely.
+    let r = c.bash("echo hi > same.txt; cat same.txt >> same.txt");
+    assert!(r.contains("--- exit 1"), "cat f >> f must fail safely: {r}");
+
+    // `head -n 0 missing` must fail.
+    let r = c.bash("head -n 0 definitely_missing_file");
+    assert!(
+        !r.contains("--- exit 0"),
+        "head -n 0 missing must fail: {r}"
+    );
+
+    // Windows drive-root `dirname` matches uutils (`C:/`).
+    #[cfg(windows)]
+    {
+        let r = c.bash("dirname C:/Windows");
+        assert!(r.starts_with("C:/\n"), "{r}");
+
+        // `hash -p` must survive first PATH lookup.
+        let r = c.bash("hash -r; hash -p C:/Windows/System32/cmd.exe mycmd; mycmd /d /c exit 13");
+        assert!(r.contains("--- exit 13"), "hash -p was lost: {r}");
+    }
+
+    // Coprocess must observe EOF when parent closes write fd.
+    let r = c.bash(
+        "coproc { while read -r s; do echo \"got $s\"; done; echo done; }; \
+         echo hi >&${COPROC[1]}; eval \"exec ${COPROC[1]}>&-\"; \
+         read -r -t 2 -u ${COPROC[0]} a; read -r -t 2 -u ${COPROC[0]} b; \
+         echo \"[$a] [$b]\"",
+    );
+    assert!(r.starts_with("[got hi] [done]\n"), "coproc EOF failed: {r}");
+}
+
+#[test]
+fn deleted_session_cwd_recovers_after_worker_respawn() {
+    let dir = TempDir::new("deleted-cwd");
+    let mut c = Client::start(dir.path());
+    let root_str = dir.path().to_string_lossy().replace('\\', "/");
+    let quoted_root = root_str.replace('\'', r"'\''");
+    let expected_name = dir.path().file_name().unwrap().to_string_lossy();
+
+    // Enter a subdirectory that will be removed out from under the session.
+    let r = c.bash("mkdir doomed && cd doomed");
+    assert!(
+        r.contains("--- exit 0") && r.contains("/doomed · "),
+        "failed to enter doomed: {r}"
+    );
+
+    // Delete `doomed` from another cwd-scoped call.
+    let (r, err) = c.call(
+        "bash",
+        &json!({"command": "rm -rf doomed", "cwd": root_str}),
+    );
+    assert!(
+        !err && r.contains("--- exit 0"),
+        "rm -rf doomed failed: {r}"
+    );
+    assert!(!dir.path().join("doomed").exists());
+
+    // Force a session worker respawn via a hard timeout (in-process shell loop so it doesn't
+    // fail `CreateProcess` on the already-deleted `doomed` cwd).
+    let (r, err) = c.call(
+        "bash",
+        &json!({"command": "while :; do :; done", "timeout_ms": 300}),
+    );
+    assert!(!err && r.contains("stopped after"), "expected timeout: {r}");
+
+    // Recover by `cd`-ing back to an existing directory on the respawned session worker.
+    let (r, err) = c.call(
+        "bash",
+        &json!({"command": format!("cd '{quoted_root}' && basename \"$PWD\"")}),
+    );
+    assert!(
+        !err && r.starts_with(&format!("{expected_name}\n")) && r.contains("--- exit 0"),
+        "failed to recover after deleted cwd: {r}"
+    );
+
+    // Subsequent commands run cleanly in the recovered cwd.
+    let after = c.bash("basename \"$PWD\"");
+    assert!(
+        after.starts_with(&format!("{expected_name}\n")) && after.contains("--- exit 0"),
+        "post-recovery cwd mismatch: {after}"
+    );
+}
+
+#[test]
+fn concurrent_bash_output_reads_do_not_duplicate_or_panic() {
+    let dir = TempDir::new("concurrent-output");
+    let mut c = Client::start(dir.path());
+
+    // 1. Burst of 8 concurrent `bash_output` calls racing on 200 unread lines.
+    let (started, err) = c.call(
+        "bash",
+        &json!({"command": "seq 1 200 && touch done.flag", "run_in_background": true}),
+    );
+    assert!(!err, "{started}");
+    let id1 = parse_job_id(&started, "started background job ");
+
+    let wait_flag = Instant::now();
+    while !dir.path().join("done.flag").exists() {
+        assert!(
+            wait_flag.elapsed() < Duration::from_secs(10),
+            "timed out waiting for background job to produce output"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut req_ids = Vec::with_capacity(8);
+    for _ in 0..8 {
+        c.next += 1;
+        let rid = c.next;
+        req_ids.push(rid);
+        c.send(&json!({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "method": "tools/call",
+            "params": {"name": "bash_output", "arguments": {"id": id1, "wait_ms": 0}}
+        }));
+    }
+
+    let mut seen_nums = Vec::new();
+    let mut responses = 0usize;
+    while responses < req_ids.len() {
+        let mut line = String::new();
+        assert!(c.stdout.read_line(&mut line).unwrap() > 0, "server closed");
+        let msg: Value = serde_json::from_str(&line).unwrap();
+        let Some(rid) = msg["id"].as_u64() else {
+            continue;
+        };
+        if !req_ids.contains(&rid) {
+            continue;
+        }
+        assert!(msg.get("error").is_none(), "{msg}");
+        assert!(
+            !msg["result"]["isError"].as_bool().unwrap_or(false),
+            "{msg}"
+        );
+        let text: String = msg["result"]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x["text"].as_str())
+            .collect();
+        for out_line in text.lines() {
+            if let Ok(n) = out_line.parse::<u32>() {
+                seen_nums.push(n);
+            }
+        }
+        responses += 1;
+    }
+
+    seen_nums.sort_unstable();
+    let expected: Vec<u32> = (1..=200).collect();
+    assert_eq!(
+        seen_nums, expected,
+        "concurrent bash_output reads duplicated or missed lines"
+    );
+
+    // Follow-up `bash_wait` shares the advanced cursor and must not re-emit already-read lines.
+    let (waited, err) = c.call(
+        "bash_wait",
+        &json!({"ids": [id1], "mode": "all", "wait_ms": 5000}),
+    );
+    assert!(!err && waited.contains("ended, exit 0"), "{waited}");
+    assert!(
+        !waited.lines().any(|l| l.parse::<u32>().is_ok()),
+        "bash_wait re-emitted lines already read by bash_output: {waited}"
+    );
+
+    // 2. Concurrent waiting `bash_output` calls waking simultaneously on a running job's output.
+    let (started2, err) = c.call(
+        "bash",
+        &json!({"command": "sleep 0.15; printf '%s-%s\\n' ATOMIC TOKEN", "run_in_background": true}),
+    );
+    assert!(!err, "{started2}");
+    let id2 = parse_job_id(&started2, "started background job ");
+
+    let mut wait_req_ids = Vec::with_capacity(6);
+    for _ in 0..6 {
+        c.next += 1;
+        let rid = c.next;
+        wait_req_ids.push(rid);
+        c.send(&json!({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "method": "tools/call",
+            "params": {"name": "bash_output", "arguments": {"id": id2, "wait_ms": 5000}}
+        }));
+    }
+
+    let mut token_hits = 0usize;
+    let mut wait_responses = 0usize;
+    while wait_responses < wait_req_ids.len() {
+        let mut line = String::new();
+        assert!(c.stdout.read_line(&mut line).unwrap() > 0, "server closed");
+        let msg: Value = serde_json::from_str(&line).unwrap();
+        let Some(rid) = msg["id"].as_u64() else {
+            continue;
+        };
+        if !wait_req_ids.contains(&rid) {
+            continue;
+        }
+        assert!(msg.get("error").is_none(), "{msg}");
+        assert!(
+            !msg["result"]["isError"].as_bool().unwrap_or(false),
+            "{msg}"
+        );
+        let text: String = msg["result"]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x["text"].as_str())
+            .collect();
+        token_hits += text.lines().filter(|&l| l == "ATOMIC-TOKEN").count();
+        wait_responses += 1;
+    }
+
+    assert_eq!(
+        token_hits, 1,
+        "expected ATOMIC-TOKEN exactly once across concurrent waiting bash_output calls"
+    );
 }

@@ -1,4 +1,4 @@
-/* Linked into sill's GNU tools for Windows (scripts/build-gnu-tools.sh), with shim.c.
+/* Linked into shill's GNU tools for Windows (scripts/build-gnu-tools.sh), with shim.c.
  *
  * Directory listings that don't fail on some file names. The tools run in the UTF-8 code
  * page (utf8.manifest), and read directories through the C runtime's _findfirst64 and
@@ -20,7 +20,7 @@
 #include <time.h>
 #include <windows.h>
 
-struct sill_finddata64 { /* struct __finddata64_t */
+struct shill_finddata64 { /* struct __finddata64_t */
     unsigned attrib;
     __time64_t time_create;
     __time64_t time_access;
@@ -79,7 +79,7 @@ static void to_ansi(const WIN32_FIND_DATAW *w, const char name[260], WIN32_FIND_
     a->cAlternateFileName[0] = '\0';
 }
 
-static HANDLE WINAPI sill_FindFirstFileA(LPCSTR spec, LPWIN32_FIND_DATAA a)
+static HANDLE WINAPI shill_FindFirstFileA(LPCSTR spec, LPWIN32_FIND_DATAA a)
 {
     WIN32_FIND_DATAW w;
     char name[260];
@@ -89,7 +89,7 @@ static HANDLE WINAPI sill_FindFirstFileA(LPCSTR spec, LPWIN32_FIND_DATAA a)
     return h;
 }
 
-static BOOL WINAPI sill_FindNextFileA(HANDLE h, LPWIN32_FIND_DATAA a)
+static BOOL WINAPI shill_FindNextFileA(HANDLE h, LPWIN32_FIND_DATAA a)
 {
     WIN32_FIND_DATAW w;
     char name[260];
@@ -107,7 +107,7 @@ static __time64_t unix_time(FILETIME ft)
     return (__time64_t)((t - 116444736000000000ULL) / 10000000ULL);
 }
 
-static void to_finddata(const WIN32_FIND_DATAW *w, const char name[260], struct sill_finddata64 *f)
+static void to_finddata(const WIN32_FIND_DATAW *w, const char name[260], struct shill_finddata64 *f)
 {
     f->attrib = w->dwFileAttributes == FILE_ATTRIBUTE_NORMAL ? 0 : w->dwFileAttributes;
     f->time_create = unix_time(w->ftCreationTime);
@@ -136,7 +136,7 @@ static void set_errno_from_last_error(void)
     }
 }
 
-intptr_t __cdecl _findfirst64(const char *spec, struct sill_finddata64 *f)
+intptr_t __cdecl _findfirst64(const char *spec, struct shill_finddata64 *f)
 {
     WIN32_FIND_DATAW w;
     char name[260];
@@ -149,7 +149,7 @@ intptr_t __cdecl _findfirst64(const char *spec, struct sill_finddata64 *f)
     return (intptr_t)h;
 }
 
-int __cdecl _findnext64(intptr_t h, struct sill_finddata64 *f)
+int __cdecl _findnext64(intptr_t h, struct shill_finddata64 *f)
 {
     WIN32_FIND_DATAW w;
     char name[260];
@@ -163,7 +163,7 @@ int __cdecl _findnext64(intptr_t h, struct sill_finddata64 *f)
 
 /* The same for the other layouts of the C runtime's find data (32-bit size, or 32-bit
  * times as well), which a build picks by its file-offset and time sizes. */
-struct sill_finddata64i32 {
+struct shill_finddata64i32 {
     unsigned attrib;
     __time64_t time_create;
     __time64_t time_access;
@@ -171,7 +171,7 @@ struct sill_finddata64i32 {
     unsigned long size;
     char name[260];
 };
-struct sill_finddata32 {
+struct shill_finddata32 {
     unsigned attrib;
     __time32_t time_create;
     __time32_t time_access;
@@ -180,7 +180,7 @@ struct sill_finddata32 {
     char name[260];
 };
 
-static void to_finddata64i32(const struct sill_finddata64 *f, struct sill_finddata64i32 *g)
+static void to_finddata64i32(const struct shill_finddata64 *f, struct shill_finddata64i32 *g)
 {
     g->attrib = f->attrib;
     g->time_create = f->time_create;
@@ -190,7 +190,7 @@ static void to_finddata64i32(const struct sill_finddata64 *f, struct sill_findda
     memcpy(g->name, f->name, 260);
 }
 
-static void to_finddata32(const struct sill_finddata64 *f, struct sill_finddata32 *g)
+static void to_finddata32(const struct shill_finddata64 *f, struct shill_finddata32 *g)
 {
     g->attrib = f->attrib;
     g->time_create = (__time32_t)f->time_create;
@@ -200,36 +200,36 @@ static void to_finddata32(const struct sill_finddata64 *f, struct sill_finddata3
     memcpy(g->name, f->name, 260);
 }
 
-intptr_t __cdecl _findfirst64i32(const char *spec, struct sill_finddata64i32 *g)
+intptr_t __cdecl _findfirst64i32(const char *spec, struct shill_finddata64i32 *g)
 {
-    struct sill_finddata64 f;
+    struct shill_finddata64 f;
     intptr_t h = _findfirst64(spec, &f);
     if (h != -1)
         to_finddata64i32(&f, g);
     return h;
 }
 
-int __cdecl _findnext64i32(intptr_t h, struct sill_finddata64i32 *g)
+int __cdecl _findnext64i32(intptr_t h, struct shill_finddata64i32 *g)
 {
-    struct sill_finddata64 f;
+    struct shill_finddata64 f;
     int r = _findnext64(h, &f);
     if (r == 0)
         to_finddata64i32(&f, g);
     return r;
 }
 
-intptr_t __cdecl _findfirst32(const char *spec, struct sill_finddata32 *g)
+intptr_t __cdecl _findfirst32(const char *spec, struct shill_finddata32 *g)
 {
-    struct sill_finddata64 f;
+    struct shill_finddata64 f;
     intptr_t h = _findfirst64(spec, &f);
     if (h != -1)
         to_finddata32(&f, g);
     return h;
 }
 
-int __cdecl _findnext32(intptr_t h, struct sill_finddata32 *g)
+int __cdecl _findnext32(intptr_t h, struct shill_finddata32 *g)
 {
-    struct sill_finddata64 f;
+    struct shill_finddata64 f;
     int r = _findnext64(h, &f);
     if (r == 0)
         to_finddata32(&f, g);
@@ -237,11 +237,11 @@ int __cdecl _findnext32(intptr_t h, struct sill_finddata32 *g)
 }
 
 /* The import entries the tools' calls go through. */
-HANDLE (WINAPI *__imp_FindFirstFileA)(LPCSTR, LPWIN32_FIND_DATAA) = sill_FindFirstFileA;
-BOOL (WINAPI *__imp_FindNextFileA)(HANDLE, LPWIN32_FIND_DATAA) = sill_FindNextFileA;
-intptr_t (__cdecl *__imp__findfirst64)(const char *, struct sill_finddata64 *) = _findfirst64;
-int (__cdecl *__imp__findnext64)(intptr_t, struct sill_finddata64 *) = _findnext64;
-intptr_t (__cdecl *__imp__findfirst64i32)(const char *, struct sill_finddata64i32 *) = _findfirst64i32;
-int (__cdecl *__imp__findnext64i32)(intptr_t, struct sill_finddata64i32 *) = _findnext64i32;
-intptr_t (__cdecl *__imp__findfirst32)(const char *, struct sill_finddata32 *) = _findfirst32;
-int (__cdecl *__imp__findnext32)(intptr_t, struct sill_finddata32 *) = _findnext32;
+HANDLE (WINAPI *__imp_FindFirstFileA)(LPCSTR, LPWIN32_FIND_DATAA) = shill_FindFirstFileA;
+BOOL (WINAPI *__imp_FindNextFileA)(HANDLE, LPWIN32_FIND_DATAA) = shill_FindNextFileA;
+intptr_t (__cdecl *__imp__findfirst64)(const char *, struct shill_finddata64 *) = _findfirst64;
+int (__cdecl *__imp__findnext64)(intptr_t, struct shill_finddata64 *) = _findnext64;
+intptr_t (__cdecl *__imp__findfirst64i32)(const char *, struct shill_finddata64i32 *) = _findfirst64i32;
+int (__cdecl *__imp__findnext64i32)(intptr_t, struct shill_finddata64i32 *) = _findnext64i32;
+intptr_t (__cdecl *__imp__findfirst32)(const char *, struct shill_finddata32 *) = _findfirst32;
+int (__cdecl *__imp__findnext32)(intptr_t, struct shill_finddata32 *) = _findnext32;

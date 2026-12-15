@@ -143,6 +143,18 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     where
         String: From<S>,
     {
+        // shill: bypass global cache for command-local `PATH=... cmd` overrides; otherwise
+        // invalidate cached entries when persistent `PATH` changes.
+        if self
+            .env
+            .get("PATH")
+            .is_some_and(|(scope, _)| scope == crate::env::EnvironmentScope::Command)
+        {
+            return self.find_first_executable_in_path(&candidate_name);
+        }
+        let current_path = self.env.get_str("PATH", self).unwrap_or_default().into_owned();
+        self.program_location_cache.sync_path_env(&current_path);
+
         if let Some(cached_path) = self.program_location_cache.get(&candidate_name) {
             Some(cached_path)
         } else if let Some(found_path) = self.find_first_executable_in_path(&candidate_name) {
@@ -182,11 +194,24 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
     where
         String: From<S>,
     {
+        // shill: bypass global cache for command-local `PATH=... cmd` overrides; otherwise
+        // invalidate cached entries when persistent `PATH` changes.
+        if self
+            .env
+            .get("PATH")
+            .is_some_and(|(scope, _)| scope == crate::env::EnvironmentScope::Command)
+        {
+            return self.resolve_command_in_path(candidate_name.as_ref());
+        }
+        let current_path = self.env.get_str("PATH", self).unwrap_or_default().into_owned();
+        self.program_location_cache.sync_path_env(&current_path);
+
         if let Some(cached_path) = self.program_location_cache.get(&candidate_name) {
             return Some(cached_path);
         }
 
-        let found_path = self.resolve_command_in_path(candidate_name.as_ref())?;
+        let paths = crate::sys::fs::split_paths(&current_path);
+        let found_path = pathsearch::resolve_command(paths, candidate_name.as_ref())?;
         self.program_location_cache
             .set(candidate_name, found_path.clone());
 

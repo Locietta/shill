@@ -300,7 +300,7 @@ CASES = [
      "script": "npm init; echo \"rc=$?\"", "needs": ["npm"],
      "timeout": 30, "check": lambda o, e, c, s: s < 25 and "rc=" in text(o)},
 
-    # --- look-alikes: sill's rules don't fire on what only resembles their trigger ------------------
+    # --- look-alikes: shill's rules don't fire on what only resembles their trigger ------------------
     {"id": "alike-subst-lone-cr", "cat": "alike",
      "why": "A CR that doesn't end a line stays in `$(...)`'s text, as in bash.",
      "script": "x=$(printf 'a\\r'); printf '%s' \"$x\" | od -An -tx1 | tr -d ' \\n'; echo",
@@ -358,7 +358,7 @@ CASES = [
     {"id": "tools-seq-head", "cat": "tools", "why": "`seq ... | head` prints no broken-pipe error.",
      "script": "seq 1 100000 | head -1", "check": lambda o, e, c, s: text(o) == "1\n" and e.strip() == b""},
     {"id": "tools-make-recipe", "cat": "tools",
-     "why": "make runs recipes with the shell (sill's sh.exe), wherever it is installed (a path with a space too).",
+     "why": "make runs recipes with the shell (shill's sh.exe), wherever it is installed (a path with a space too).",
      "files": {"Makefile": "all:\n\t@echo made $(word 2,a b)\n\t@echo shell $$((1+1))\n"},
      "script": "make", "expect": "made b\nshell 2\n"},
     {"id": "tools-which-missing", "cat": "tools",

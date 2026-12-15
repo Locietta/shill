@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-/// Reads `SHILL_<suffix>` if set and non-empty, otherwise falls back to `SILL_<suffix>`.
+/// Reads `SHILL_<suffix>` if set and non-empty.
 pub(crate) fn env_var_os(suffix: &str) -> Option<OsString> {
     env_var_os_with(suffix, |name| std::env::var_os(name))
 }
@@ -15,19 +15,14 @@ pub(crate) fn env_var(suffix: &str) -> Option<String> {
     env_var_os(suffix).and_then(|v| v.into_string().ok())
 }
 
-/// Boolean environment flag for `SHILL_<suffix>` / `SILL_<suffix>`: any non-empty value
-/// other than `"0"` is true.
+/// Boolean environment flag for `SHILL_<suffix>`: any non-empty value other than `"0"` is true.
 pub(crate) fn env_flag(suffix: &str) -> bool {
     env_flag_with(suffix, |name| std::env::var_os(name))
 }
 
 fn env_var_os_with(suffix: &str, get: impl Fn(&str) -> Option<OsString>) -> Option<OsString> {
     let primary = format!("SHILL_{suffix}");
-    if let Some(v) = get(&primary).filter(|v| !v.is_empty()) {
-        return Some(v);
-    }
-    let legacy = format!("SILL_{suffix}");
-    get(&legacy).filter(|v| !v.is_empty())
+    get(&primary).filter(|v| !v.is_empty())
 }
 
 fn env_flag_with(suffix: &str, get: impl Fn(&str) -> Option<OsString>) -> bool {
@@ -105,30 +100,28 @@ mod tests {
     }
 
     #[test]
-    fn shill_env_wins_and_empty_falls_back_to_sill() {
-        let get = lookup(&[("SHILL_FOO", "new"), ("SILL_FOO", "old")]);
-        assert_eq!(env_var_os_with("FOO", &get), Some(OsString::from("new")));
-
-        let get = lookup(&[("SHILL_FOO", ""), ("SILL_FOO", "old")]);
-        assert_eq!(env_var_os_with("FOO", &get), Some(OsString::from("old")));
-
-        let get = lookup(&[("SHILL_FOO", ""), ("SILL_FOO", "")]);
-        assert_eq!(env_var_os_with("FOO", &get), None);
+    fn shill_env_ignores_empty_and_missing() {
+        assert_eq!(
+            env_var_os_with("FOO", lookup(&[("SHILL_FOO", "val")])),
+            Some(OsString::from("val"))
+        );
+        assert_eq!(env_var_os_with("FOO", lookup(&[("SHILL_FOO", "")])), None);
+        assert_eq!(env_var_os_with("FOO", lookup(&[])), None);
     }
 
     #[test]
-    fn env_flag_handles_truthiness_and_fallback() {
+    fn env_flag_handles_truthiness() {
         assert!(env_flag_with(
             "NO_TOOLS",
             lookup(&[("SHILL_NO_TOOLS", "1")])
         ));
         assert!(!env_flag_with(
             "NO_TOOLS",
-            lookup(&[("SHILL_NO_TOOLS", "0"), ("SILL_NO_TOOLS", "1")])
+            lookup(&[("SHILL_NO_TOOLS", "0")])
         ));
-        assert!(env_flag_with(
+        assert!(!env_flag_with(
             "NO_TOOLS",
-            lookup(&[("SHILL_NO_TOOLS", ""), ("SILL_NO_TOOLS", "1")])
+            lookup(&[("SHILL_NO_TOOLS", "")])
         ));
         assert!(!env_flag_with("NO_TOOLS", lookup(&[])));
     }

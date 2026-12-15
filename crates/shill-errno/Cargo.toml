@@ -1,5 +1,5 @@
 [package]
-name = "sill-errno"
+name = "shill-errno"
 version = "0.1.0"
 description = "POSIX wording (strerror) for Windows system error codes"
 edition.workspace = true

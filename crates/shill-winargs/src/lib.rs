@@ -140,13 +140,18 @@ pub fn encode_exe<S: AsRef<str>>(argv: &[S]) -> Result<String, EncodeError> {
     Ok(out)
 }
 
-fn push_bat_arg(out: &mut String, arg: &str) -> Result<(), EncodeError> {
+fn validate_bat_arg(arg: &str) -> Result<(), EncodeError> {
     if arg.contains('\0') {
         return Err(EncodeError::NulInArgument);
     }
     if arg.contains(['\r', '\n']) {
         return Err(EncodeError::CrLfInBatchArgument);
     }
+    Ok(())
+}
+
+fn push_bat_arg(out: &mut String, arg: &str) -> Result<(), EncodeError> {
+    validate_bat_arg(arg)?;
     let quote = arg.is_empty()
         || arg.ends_with('\\')
         || arg.chars().any(|ch| {
@@ -188,6 +193,10 @@ fn push_bat_arg(out: &mut String, arg: &str) -> Result<(), EncodeError> {
 /// `lpCommandLine` for `cmd.exe`.
 pub fn encode_bat<S: AsRef<str>>(argv: &[S]) -> Result<String, EncodeError> {
     let script = argv.first().map_or("", AsRef::as_ref);
+    if script.is_empty() {
+        return Err(EncodeError::EmptyProgram);
+    }
+    validate_bat_arg(script)?;
     if script.contains('"') || script.ends_with('\\') {
         return Err(EncodeError::BadScriptName);
     }
@@ -280,15 +289,19 @@ pub fn encode_cmd_exe_args<S: AsRef<str>>(args: &[S]) -> Result<String, EncodeEr
     Ok(line)
 }
 
-/// One word of a cmd.exe command: as written, or in plain double quotes if it has a
-/// space, tab or metacharacter (cmd has no escape for a `"` inside quotes).
+/// Preserve a single fully quoted word. For mixed quoting, double every embedded
+/// quote so none can end the outer quoted region and expose a command operator.
 fn cmd_word(a: &str) -> String {
-    if a.is_empty() {
-        return "\"\"".to_owned();
+    if a.contains('"') {
+        if a.strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .is_some_and(|inner| !inner.contains('"'))
+        {
+            return a.to_owned();
+        }
+        return format!("\"{}\"", a.replace('"', "\"\""));
     }
-    if a.contains([' ', '\t', '&', '|', '<', '>', '(', ')', '^', ',', ';', '='])
-        && !a.starts_with('"')
-    {
+    if a.is_empty() || a.contains([' ', '\t', '&', '|', '<', '>', '(', ')', '^', ',', ';', '=']) {
         format!("\"{a}\"")
     } else {
         a.to_owned()
@@ -306,6 +319,27 @@ pub fn is_cmd_exe(program: &std::path::Path) -> bool {
 #[cfg(test)]
 mod cmd_exe_tests {
     use super::*;
+
+    #[test]
+    fn invalid_batch_script_names_are_refused() {
+        assert_eq!(encode_bat::<&str>(&[]), Err(EncodeError::EmptyProgram));
+        assert_eq!(encode_bat(&["", "arg"]), Err(EncodeError::EmptyProgram));
+        assert_eq!(encode_bat(&["a\0.cmd"]), Err(EncodeError::NulInArgument));
+        for script in ["a\r.cmd", "a\n.cmd"] {
+            assert_eq!(encode_bat(&[script]), Err(EncodeError::CrLfInBatchArgument));
+        }
+    }
+
+    #[test]
+    fn mixed_quotes_cannot_expose_cmd_operators() {
+        assert_eq!(cmd_word(r#""a & b""#), r#""a & b""#);
+        assert_eq!(
+            encode_cmd_exe_args(&["/c", "echo", r#""foo" & calc"#]).unwrap(),
+            r#"/s /c "echo """foo"" & calc"""#
+        );
+        assert_eq!(cmd_word(r#""a"|"b""#), r#""""a""|""b""""#);
+        assert_eq!(cmd_word(r#"a" > out"#), r#""a"" > out""#);
+    }
 
     #[test]
     fn single_command_string_is_verbatim_under_s() {
@@ -571,7 +605,7 @@ mod dev_null_tests {
     }
 }
 
-/// sill: which of a tool's arguments are a pattern or a script rather than a path, so they
+/// shill: which of a tool's arguments are a pattern or a script rather than a path, so they
 /// aren't read as `/c/...` paths: `sed '/c/d'`, `awk '/c/ {n++}'`, `grep '/c/' f`, and the
 /// patterns of `find -name`, `-path` and kin. Without `-e`/`-f`, the first operand of grep
 /// and sed, and of awk without `-f`, is the pattern or script.

@@ -1,4 +1,4 @@
-//! Regression tests for sill's changes to the vendored brush, run against the real
+//! Regression tests for shill's changes to the vendored brush, run against the real
 //! binary. Each script runs under a timeout, so a deadlock fails instead of hanging.
 //! Windows-only behaviour is checked in the windows CI job.
 
@@ -74,7 +74,7 @@ fn tmp_is_the_drive_root_tmp_directory() {
 fn tmp_file_is_shared_with_native_programs() {
     // The shell's redirect and a native program given the same /tmp path agree.
     let out = stdout_of(
-        "echo shared > /tmp/sill-tmp-share.txt && cmd.exe /d /c type '\\tmp\\sill-tmp-share.txt' && rm -f /tmp/sill-tmp-share.txt",
+        "echo shared > /tmp/shill-tmp-share.txt && cmd.exe /d /c type '\\tmp\\shill-tmp-share.txt' && rm -f /tmp/shill-tmp-share.txt",
     );
     assert_eq!(out.replace('\r', "").trim(), "shared");
 }
@@ -90,7 +90,7 @@ fn msys_double_slash_switch_reaches_native_programs_as_single_slash() {
 #[cfg(windows)]
 fn redirect_into_msys_path() {
     let out = stdout_of(
-        "echo hello > /tmp/sill-redirect-test.txt && read -r l < /tmp/sill-redirect-test.txt && rm -f /tmp/sill-redirect-test.txt && echo $l",
+        "echo hello > /tmp/shill-redirect-test.txt && read -r l < /tmp/shill-redirect-test.txt && rm -f /tmp/shill-redirect-test.txt && echo $l",
     );
     assert_eq!(out, "hello");
 }
@@ -124,7 +124,7 @@ fn pwd_physical_has_no_verbatim_prefix() {
 #[test]
 fn native_command_runs_while_shell_holds_fd_3() {
     let out = stdout_of(
-        "f=\"${TMPDIR:-${TEMP:-/tmp}}/sill-fd3-$$.txt\"; exec 3>\"$f\"; echo to-fd3 >&3; \
+        "f=\"${TMPDIR:-${TEMP:-/tmp}}/shill-fd3-$$.txt\"; exec 3>\"$f\"; echo to-fd3 >&3; \
          sh_out=$(cmd_or_true() { command -v cmd.exe >/dev/null && cmd.exe /d /c echo native-ok || echo native-ok; }; cmd_or_true); \
          exec 3>&-; echo \"$sh_out\"; read -r l < \"$f\"; echo \"$l\"",
     );
@@ -137,7 +137,7 @@ fn native_command_runs_while_shell_holds_fd_3() {
 #[test]
 fn bundled_coreutils_work_with_empty_path() {
     let out = stdout_of(
-        "PATH=; d=\"${TMPDIR:-${TEMP:-/tmp}}/sill-uu-$$\"; mkdir -p \"$d\" && cd \"$d\" && \
+        "PATH=; d=\"${TMPDIR:-${TEMP:-/tmp}}/shill-uu-$$\"; mkdir -p \"$d\" && cd \"$d\" && \
          printf 'b 2\\na 1\\nc 3\\n' > f.txt && cat f.txt | sort | head -n 2 | cut -d' ' -f1 | tr '\\n' ,; \
          wc -l < f.txt; basename \"$d/f.txt\"; cd .. && rm -r \"$d\" && echo cleaned",
     );
@@ -147,7 +147,7 @@ fn bundled_coreutils_work_with_empty_path() {
 #[test]
 fn ls_hides_dotfiles_like_gnu() {
     let out = stdout_of(
-        "d=\"${TMPDIR:-${TEMP:-/tmp}}/sill-ls-$$\"; mkdir -p \"$d\" && cd \"$d\" && \
+        "d=\"${TMPDIR:-${TEMP:-/tmp}}/shill-ls-$$\"; mkdir -p \"$d\" && cd \"$d\" && \
          touch .hidden visible && ls; echo --; ls -A; cd .. && rm -r \"$d\"",
     );
     assert_eq!(out.replace('\r', ""), "visible\n--\n.hidden\nvisible");
@@ -157,7 +157,7 @@ fn ls_hides_dotfiles_like_gnu() {
 
 #[test]
 fn command_not_found_is_bash_shaped_and_plain() {
-    let r = common::sill("nosuchcmd-xyz; echo \"rc=$?\"");
+    let r = common::shill("nosuchcmd-xyz; echo \"rc=$?\"");
     assert_eq!(r.stdout.trim_end(), "rc=127");
     assert!(
         !r.stderr.contains('\u{1b}'),
@@ -174,7 +174,7 @@ fn command_not_found_is_bash_shaped_and_plain() {
 #[test]
 #[cfg(windows)]
 fn linux_only_command_names_the_windows_alternative() {
-    let r = common::sill("apt-get install -y jq; echo \"rc=$?\"");
+    let r = common::shill("apt-get install -y jq; echo \"rc=$?\"");
     assert_eq!(r.stdout.trim_end(), "rc=127");
     assert!(r.stderr.contains("winget"), "stderr: {:?}", r.stderr);
 }
@@ -200,7 +200,7 @@ fn usr_bin_command_runs_the_command() {
 #[test]
 #[cfg(windows)]
 fn bundled_utility_errors_name_the_utility_in_plain_english() {
-    let r = common::sill("ls /c/no-such-dir-sill-xyz");
+    let r = common::shill("ls /c/no-such-dir-shill-xyz");
     assert!(
         r.stderr.starts_with("ls: cannot access"),
         "want `ls: cannot access ...`, got {:?}",
@@ -243,7 +243,7 @@ fn command_v_prints_forward_slashes() {
 #[test]
 #[cfg(windows)]
 fn cmd_c_runs_a_whole_command_string_verbatim() {
-    let dir = std::env::temp_dir().join(format!("sill cmd test dir {}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shill cmd test dir {}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     // (cmd expands %VAR% when it parses the line, before `call` runs, so the batch file
@@ -259,7 +259,7 @@ fn cmd_c_runs_a_whole_command_string_verbatim() {
 #[test]
 #[cfg(windows)]
 fn cmd_c_with_separate_words_quotes_spaced_ones() {
-    let dir = std::env::temp_dir().join(format!("sill cmd words dir {}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shill cmd words dir {}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("marker.txt"), "x").unwrap();
@@ -274,7 +274,7 @@ fn cmd_c_with_separate_words_quotes_spaced_ones() {
 #[test]
 #[cfg(windows)]
 fn bundled_tools_accept_msys_drive_paths() {
-    // busybox tools in tools\ are sill's own; `find /c/...` silently found nothing before.
+    // busybox tools in tools\ are shill's own; `find /c/...` silently found nothing before.
     // (Only meaningful in the packaged layout; skipped when there's no tools dir.)
     let tools = std::path::Path::new(env!("CARGO_BIN_EXE_shill")).with_file_name("tools");
     if !tools.is_dir() {
@@ -335,11 +335,11 @@ fn process_substitution_redirect_still_works() {
     assert_eq!(out, "[x]\n[y]");
 }
 
-// sill's own directory first on PATH, and agent-friendly env defaults (Windows).
+// shill's own directory first on PATH, and agent-friendly env defaults (Windows).
 
 #[test]
 #[cfg(windows)]
-fn bash_on_path_is_sill_itself() {
+fn bash_on_path_is_shill_itself() {
     let exe_dir = std::path::Path::new(env!("CARGO_BIN_EXE_shill"))
         .parent()
         .unwrap()
@@ -410,7 +410,7 @@ fn windows_variable_names_match_git_bash() {
 #[test]
 #[cfg(windows)]
 fn git_paths_are_utf8() {
-    let dir = std::env::temp_dir().join(format!("sill-git-utf8-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shill-git-utf8-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("中文.txt"), "x").unwrap();
@@ -458,7 +458,7 @@ fn msvc_env_builds_caches_and_hints() {
         eprintln!("no Visual Studio; skipped");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("sill-msvc-env-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shill-msvc-env-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -522,7 +522,7 @@ fn msvc_env_builds_caches_and_hints() {
 #[test]
 #[cfg(windows)]
 fn shebang_scripts_run() {
-    let dir = std::env::temp_dir().join(format!("sill-shebang-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shill-shebang-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("bin")).unwrap();
     std::fs::write(dir.join("build.sh"), "#!/bin/sh\necho \"sh $0 $1\"\n").unwrap();
@@ -630,7 +630,7 @@ fn lsof_ports_and_files() {
         eprintln!("no python; skipped");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("sill-lsof-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shill-lsof-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let script = r#"
@@ -666,7 +666,7 @@ lsof -p 1; echo "unsupported: $?"
 #[test]
 #[cfg(windows)]
 fn file_identifies_what_agents_ask_about() {
-    let dir = std::env::temp_dir().join(format!("sill-file-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shill-file-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("app.ini"), "[server]\r\nport=8080\r\n").unwrap();
@@ -719,7 +719,7 @@ pgrep -f "ping -n 30"; echo "after: $?"
 killall no-such-process-xyz 2>&1; echo "killall-none: $?"
 cygpath -w /c/Windows/System32; cygpath -u 'C:\Program Files\Git'; cygpath -m /c/x/y
 "#;
-    let dir = std::env::temp_dir().join(format!("sill-procs-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shill-procs-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let r = common::run(&["-c", script], Some(&dir));
     let out = r.stdout.replace('\r', "");
@@ -768,7 +768,6 @@ fn python3_falls_back_to_python_when_missing() {
         .args(["--norc", "--noprofile", "-c", "python3"])
         .env("PATH", &only_dir)
         .env_remove("SHILL_NO_ENV_DEFAULTS")
-        .env_remove("SILL_NO_ENV_DEFAULTS")
         .output()
         .unwrap();
     assert!(
@@ -807,4 +806,25 @@ fn tar_accepts_msys_output_archive_path() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(r.code, Some(0), "stderr: {}", r.stderr);
     assert_eq!(r.stdout.trim(), "hello.txt");
+}
+
+#[test]
+fn bundled_fast_paths_preserve_success_for_control_flow() {
+    let script = r"
+set -e
+seq 1 2 >/dev/null && echo seq-ok
+printf 'a\nb\n' | wc -l >/dev/null && echo wc-ok
+printf 'hi\n' | cat >/dev/null && echo cat-ok
+printf '1\n2\n' | head -n 1 >/dev/null && echo head-ok
+printf '1\n2\n' | tail -n 1 >/dev/null && echo tail-ok
+if basename /a/b >/dev/null && dirname /a/b >/dev/null; then
+    echo path-ok
+fi
+";
+    let r = common::run(&["-c", script], None);
+    assert_eq!(r.code, Some(0), "stderr: {}", r.stderr);
+    assert_eq!(
+        r.stdout.lines().collect::<Vec<_>>(),
+        vec!["seq-ok", "wc-ok", "cat-ok", "head-ok", "tail-ok", "path-ok"]
+    );
 }

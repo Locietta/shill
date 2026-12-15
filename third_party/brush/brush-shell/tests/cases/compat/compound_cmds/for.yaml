@@ -195,7 +195,8 @@ cases:
       echo "final: target=$target"
 
   - name: "continue with a non-numeric argument aborts the script"
-    # shill: fixed non-numeric loop count handling in break/continue
+    # shill: fixed non-numeric loop count handling in break/continue (exit 2 matches bash 5.3; bash 5.2 exited 128)
+    min_oracle_version: "5.3"
     ignore_stderr: true
     stdin: |
       for i in 1 2; do continue abc; echo "body $i"; done

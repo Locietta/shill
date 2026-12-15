@@ -248,7 +248,7 @@ jobs:
 
   windows-compat:
     name: brush compat suite on Windows (shard ${{ matrix.shard }}/4)
-    needs: [windows-build-test, windows-brush-build]
+    needs: [tools, windows-build-test, windows-brush-build]
     runs-on: windows-2025
     timeout-minutes: 30
     strategy:
@@ -261,26 +261,31 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          name: tools
+          path: ${{ runner.temp }}\tools
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
           name: shill-release-bin
-          path: shill-bin
+          path: target\release
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: brush-compat-bin
           path: compat-bin
+      - name: Assemble packaged dist\shill
+        shell: pwsh
+        run: pwsh scripts/package-windows.ps1 -Release target\release -Out dist -Busybox "$env:RUNNER_TEMP\tools\busybox.exe" -GnuTools "$env:RUNNER_TEMP\tools\gnu"
       - name: Run compat shard ${{ matrix.shard }}/4 (Git Bash oracle)
         shell: pwsh
         working-directory: third_party/brush
         env:
           BASH_PATH: C:\Program Files\Git\bin\bash.exe
-          BRUSH_PATH: ${{ github.workspace }}\shill-bin\bash.exe
-          # The interpreter is measured, not busybox against GNU tools: the oracle's tools for both.
+          BRUSH_PATH: ${{ github.workspace }}\dist\shill\bash.exe
+          # Note: brush-test-harness calls env_clear(), so dist\shill\tools is active just like
+          # the shipped package; SHILL_NO_TOOLS stays here only for any outer harness probes.
           SHILL_NO_TOOLS: "1"
           # The harness keeps a PATH directory only if it has a file named exactly `sh`.
           BRUSH_TEST_PATH_VAR: C:\Program Files\Git\usr\bin
         run: |
-          # Match scripts/package-windows.ps1 layout: sh.exe sits alongside bash.exe so `sh -c`
-          # and `#!/bin/sh` resolve to shill rather than MSYS2 Git Bash (whose PIDs break kill).
-          Copy-Item "$env:GITHUB_WORKSPACE\shill-bin\bash.exe" "$env:GITHUB_WORKSPACE\shill-bin\sh.exe"
           python -m pip install -q pyyaml
           python "$env:GITHUB_WORKSPACE\tests\compat\filter_cases.py" brush-shell\tests\cases\compat "$env:RUNNER_TEMP\compat-cases"
           $env:PATH = "C:\Program Files\Git\usr\bin;$env:PATH"

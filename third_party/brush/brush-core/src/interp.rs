@@ -2148,7 +2148,11 @@ fn setup_process_substitution(
     // producer never ran: `x=$(while read -r l; do ...; done < <(cmd); echo)` hung. (The
     // returned handle isn't needed; dropping it leaves the task running.)
     let subshell_cmd = subshell_cmd.to_owned();
+    // shill: track active `>(cmd)` output substitutions so shell exit waits for them to flush.
+    let write_psub_guard = matches!(kind, ast::ProcessSubstitutionKind::Write)
+        .then(sys::enter_write_psub);
     drop(sys::tasks::spawn_blocking(async move {
+        let _guard = write_psub_guard;
         // Intentionally ignore the result of the subshell command.
         let result = subshell_cmd
             .list

@@ -207,8 +207,10 @@ impl WorkerShell {
         let err_file = std::fs::File::create(err_path)?;
 
         let exit_code = run_one_command(&mut run_shell, command, out_file, err_file).await;
-        // Cancel any unopened process-substitution listeners so `true <(:)` never leaks handles.
+        // Cancel any unopened process-substitution listeners so `true <(:)` never leaks handles,
+        // and let any connected `>(cmd)` output substitutions finish flushing stdout.
         brush_core::sys::cancel_unconnected_psubs();
+        brush_core::sys::wait_for_write_psubs(std::time::Duration::from_secs(2));
 
         let cwd = run_shell.working_dir().to_path_buf();
 

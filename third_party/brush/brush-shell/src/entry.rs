@@ -292,6 +292,11 @@ async fn run_async(
         }
     };
 
+    // shill: cancel any unopened psub listeners and let connected `>(cmd)` tasks flush stdout
+    // before exiting the process.
+    brush_core::sys::cancel_unconnected_psubs();
+    brush_core::sys::wait_for_write_psubs(std::time::Duration::from_secs(2));
+
     // sill: what the next command of an MCP session starts with, saved after everything
     // the script did (its own EXIT trap included), so nothing in it can skip this.
     crate::session_state::save_if_asked(&mut *shell.lock().await).await;

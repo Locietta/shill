@@ -65,6 +65,54 @@ pub fn cancel_unconnected_psubs() {
     psub::cancel_unconnected_pipes();
 }
 
+/// shill: tracks in-process `>(cmd)` output process-substitution tasks so top-level shell
+/// exit and MCP worker command completion do not terminate `>(cat)` before it flushes stdout.
+static WRITE_PSUBS: std::sync::LazyLock<(std::sync::Mutex<usize>, std::sync::Condvar)> =
+    std::sync::LazyLock::new(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()));
+
+pub(crate) struct WritePsubGuard;
+
+impl Drop for WritePsubGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = &*WRITE_PSUBS;
+        let mut count = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            cv.notify_all();
+        }
+    }
+}
+
+pub(crate) fn enter_write_psub() -> WritePsubGuard {
+    let (lock, _) = &*WRITE_PSUBS;
+    let mut count = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *count += 1;
+    WritePsubGuard
+}
+
+/// shill: waits up to `timeout` for in-process `>(cmd)` output process-substitution tasks
+/// to finish flushing output before the shell exits or closes command redirections.
+pub fn wait_for_write_psubs(timeout: std::time::Duration) {
+    let (lock, cv) = &*WRITE_PSUBS;
+    let deadline = std::time::Instant::now() + timeout;
+    let mut count = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    while *count > 0 {
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let (guard, res) = cv
+            .wait_timeout(count, remaining)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        count = guard;
+        if res.timed_out() {
+            break;
+        }
+    }
+}
+
 /// shill: normalizes an exported environment list into the shell's internal form
 /// (e.g., POSIX-style `PATH`, slashed `HOME`/`TMPDIR` on Windows).
 pub fn normalize_exported_env(vars: Vec<(String, String)>) -> Vec<(String, String)> {

@@ -999,6 +999,10 @@ fn fast_cp_pipe<SE: ShellExtensions>(
         let _ = writeln!(context.stderr(), "cp: '{src_raw}' -> '{dst_raw}': {e}");
         return Some(1);
     }
+    if dst_is_pipe {
+        // shill: FlushFileBuffers blocks until the psub server has read all written bytes.
+        let _ = writer.sync_all();
+    }
     Some(0)
 }
 
@@ -1094,8 +1098,11 @@ fn fast_tee_pipe<SE: ShellExtensions>(
             }
         }
     }
-    for (_, w) in &mut writers {
+    for (target, w) in &mut writers {
         let _ = w.flush();
+        if is_windows_named_pipe(target) {
+            let _ = w.sync_all();
+        }
     }
     Some(exit_code)
 }

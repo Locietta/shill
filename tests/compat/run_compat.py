@@ -136,12 +136,36 @@ def write_summary(path, rows, totals, unexpected, timeout):
     return md
 
 
+def select_shard(files, cases, shard_spec):
+    """Deterministically partition YAML files into N size-balanced shards and return shard I (1-based)."""
+    m = re.fullmatch(r"(\d+)/(\d+)", shard_spec)
+    if not m:
+        sys.exit(f"run_compat: invalid --shard '{shard_spec}' (expected I/N, 1-based)")
+    index, total = int(m.group(1)), int(m.group(2))
+    if total < 1 or index < 1 or index > total:
+        sys.exit(f"run_compat: invalid --shard '{shard_spec}' (1 <= I <= N required)")
+    # Greedy LPT bin-packing by file size descending so all shards finish close together.
+    sized = sorted(
+        files,
+        key=lambda p: (-p.stat().st_size, p.relative_to(cases).as_posix()),
+    )
+    buckets = [[] for _ in range(total)]
+    loads = [0] * total
+    for f in sized:
+        b = min(range(total), key=lambda i: loads[i])
+        buckets[b].append(f)
+        loads[b] += f.stat().st_size
+    return sorted(buckets[index - 1], key=lambda p: p.relative_to(cases).as_posix())
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser()
     ap.add_argument("--brush-dir", required=True, type=Path)
     ap.add_argument("--cases", required=True, type=Path)
     ap.add_argument("--target-dir", type=Path, help="cargo target dir (default: BRUSH_DIR/target)")
+    ap.add_argument("--exe", type=Path, help="prebuilt brush_compat_tests executable (overrides --target-dir)")
+    ap.add_argument("--shard", help="run only shard I/N (1-based, size-balanced)")
     ap.add_argument("--timeout", type=int, default=120)
     ap.add_argument("--summary", required=True)
     ap.add_argument("--log", required=True)
@@ -149,11 +173,13 @@ def main():
     a = ap.parse_args()
 
     brush_dir = a.brush_dir.resolve()
-    exe = test_binary((a.target_dir or brush_dir / "target").resolve())
+    exe = str(a.exe.resolve()) if a.exe else test_binary((a.target_dir or brush_dir / "target").resolve())
     shell_dir = brush_dir / "brush-shell"
     cases_root = shell_dir / "tests" / "cases"
     cases = a.cases.resolve()
     files = sorted(cases.rglob("*.yaml"), key=lambda p: p.relative_to(cases).as_posix())
+    if a.shard:
+        files = select_shard(files, cases, a.shard)
 
     rows, totals, all_unexpected = [], [0] * 5, []
     try:
@@ -194,6 +220,11 @@ def main():
                     "known_to_fail": totals[3], "skipped": totals[4],
                     "hung": [r[0] for r in rows if r[1] == "HUNG"],
                     "unexpected": all_unexpected,
+                    "timeout": a.timeout,
+                    "rows": [
+                        [rel, status, secs, list(counts) if counts else None, errors, total, alive]
+                        for rel, status, secs, counts, errors, total, alive in rows
+                    ],
                 }, fh, ensure_ascii=False, indent=1)
 
 

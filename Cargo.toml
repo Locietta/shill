@@ -27,6 +27,14 @@ needless_pass_by_value = "warn"
 todo = "warn"
 unimplemented = "warn"
 
+[profile.dev]
+# Line tables keep full file:line backtraces while cutting MSVC PDB link time & disk usage.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Avoid emitting gigabytes of debug symbols for ~400 external & vendored dependency crates.
+debug = false
+
 # shill: findutils with `-exec` paths in `/` form on Windows (third_party/findutils).
 [patch.crates-io]
 findutils = { path = "third_party/findutils" }

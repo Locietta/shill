@@ -6,14 +6,23 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[lib]
+bench = false
+doc = false
+
 # Two names, one program: `bash` is the drop-in name harnesses look for.
+# `test = false` avoids linking two extra 30-45 MB empty bin test harnesses on every `cargo test`.
 [[bin]]
 name = "shill"
 path = "src/main.rs"
+test = false
+bench = false
 
 [[bin]]
 name = "bash"
 path = "src/bin/bash.rs"
+test = false
+bench = false
 
 [dependencies]
 # Non-interactive backends only: agents pipe or pass commands, no line editor needed.

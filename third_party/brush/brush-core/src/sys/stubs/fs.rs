@@ -31,17 +31,12 @@ pub fn open_null_file() -> Result<std::fs::File, error::Error> {
     Err(error::ErrorKind::NotSupportedOnThisPlatform("opening null file").into())
 }
 
-/// shill: reports whether `path` is a platform-emulated special device.
-pub const fn special_file_exists(_path: &std::path::Path) -> bool {
-    false
-}
-
 /// Gives the platform an opportunity to handle a special file path (e.g. `/dev/null`).
 //
 // This is a stub implementation that returns no result.
 pub fn try_open_special_file(
     _path: &std::path::Path,
-) -> Option<Result<crate::openfiles::OpenFile, std::io::Error>> {
+) -> Option<Result<std::fs::File, std::io::Error>> {
     None
 }
 

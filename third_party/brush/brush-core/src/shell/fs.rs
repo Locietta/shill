@@ -112,7 +112,12 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         let path_var = self.env.get_str("PATH", self).unwrap_or_default();
         let paths = crate::sys::fs::split_paths(path_var.as_ref());
 
-        pathsearch::search_for_executable_with_prefix(paths, filename_prefix, case_insensitive)
+        pathsearch::search_for_executable_with_prefix(
+            paths,
+            filename_prefix,
+            case_insensitive,
+            Some(self.working_dir().to_path_buf()),
+        )
     }
 
     /// Determines whether the given filename is the name of an executable in one of the
@@ -273,7 +278,7 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
         // This is checked before absolute_path so that paths like /dev/null
         // are intercepted on platforms where they aren't valid native paths.
         if let Some(result) = crate::sys::fs::try_open_special_file(path.as_ref()) {
-            return result;
+            return result.map(openfiles::OpenFile::from);
         }
 
         let path_to_open = self.absolute_path(path.as_ref());

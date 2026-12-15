@@ -1,11 +1,10 @@
 //! sill: `ulimit` on Windows.
 //!
 //! Windows has no resource limits of the Unix kind, and brush's `ulimit` was Unix-only, so a
-//! script's `ulimit -n 4096` failed with "command not found" (and stopped a `set -e` script).
-//! This reports what Git Bash reports, with "unlimited" where Windows sets no limit, and
-//! accepts a new limit within the hard one: the shell remembers it (later `ulimit` calls
-//! show it) but Windows doesn't enforce it. Options Git Bash lacks (`-l`, `-m`, ...) are
-//! invalid, as there.
+//! script's `ulimit -n 4096` or `ulimit -m unlimited` failed with "command not found" / bad
+//! option (and stopped a `set -e` script). This reports explicit Windows defaults ("unlimited"
+//! where Windows sets no limit, including `-l` and `-m`, without faking Linux host numbers)
+//! and accepts new limits within the hard limit in-memory; Windows does not enforce them.
 
 use clap::Parser;
 use std::io::Write;

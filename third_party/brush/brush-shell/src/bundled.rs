@@ -1113,11 +1113,22 @@ fn fast_tee_pipe<SE: ShellExtensions>(
 /// `CreateSymbolicLinkW` (which NTFS reparse points do not normalize, breaking `cd ./symlink`)
 /// and can misclassify relative directory targets as file symlinks. Handle standard `ln -s`
 /// in-process using backslashes and `symlink_dir` when the resolved target is a directory.
+///
+/// Safety guarantees under `-f`:
+/// - Never removes a real (non-symlink) directory.
+/// - Refuses same-file self-overwrite (`ln -sf a a`).
+/// - Renames an existing destination to a sibling backup before symlink creation and restores
+///   it if `CreateSymbolicLinkW` fails (e.g. without Developer Mode / privilege 1314).
+/// - Never returns `None` (fallback) after mutating the filesystem.
 #[cfg(windows)]
 fn fast_ln_symlink<SE: ShellExtensions>(
     context: &ExecutionContext<'_, SE>,
     args: &[&str],
 ) -> Option<u8> {
+    use brush_core::sys::fs::PathExt as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static BACKUP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     let mut symbolic = false;
     let mut force = false;
     let mut no_deref = false;
@@ -1160,7 +1171,7 @@ fn fast_ln_symlink<SE: ShellExtensions>(
     }
 
     let target_raw = operands[0];
-    let dst_path = if operands.len() == 2 {
+    let (dst_path, dst_display) = if operands.len() == 2 {
         let link_raw = operands[1];
         let link_path = resolve_fast_path(context, link_raw)?;
         let link_is_existing_dir = if no_target_dir {
@@ -1175,36 +1186,28 @@ fn fast_ln_symlink<SE: ShellExtensions>(
         if link_is_existing_dir {
             let base = std::path::Path::new(target_raw.trim_end_matches(['/', '\\']))
                 .file_name()?;
-            link_path.join(base)
+            let joined = link_path.join(base);
+            let disp = format!(
+                "{}/{}",
+                link_raw.trim_end_matches(['/', '\\']),
+                base.to_string_lossy()
+            );
+            (joined, disp)
         } else {
-            link_path
+            (link_path, link_raw.to_owned())
         }
     } else {
         let base =
             std::path::Path::new(target_raw.trim_end_matches(['/', '\\'])).file_name()?;
-        context.shell.working_dir().join(base)
+        let disp = base.to_string_lossy().into_owned();
+        (context.shell.working_dir().join(base), disp)
     };
 
-    if dst_path.symlink_metadata().is_ok() {
-        if !force {
-            return None;
-        }
-        let remove_res = if dst_path
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_dir() || is_windows_dir_symlink(&dst_path))
-        {
-            std::fs::remove_dir(&dst_path)
-        } else {
-            std::fs::remove_file(&dst_path)
-        };
-        if remove_res.is_err() {
-            return None;
-        }
-    }
-
-    // Map POSIX `/c/...` drive paths if applicable, then convert `/` -> `\` so Windows
-    // kernel reparse-point resolution can traverse the link.
+    // Convert `/` -> `\` so Windows kernel reparse-point resolution can traverse the link.
+    // Only map POSIX `/c/...` drive syntax when the mapped native path actually exists,
+    // preserving arbitrary literal targets otherwise.
     let mapped_target = brush_core::sys::fs::map_shell_path(std::path::Path::new(target_raw))
+        .filter(|p| p.exists())
         .map_or_else(
             || target_raw.replace('/', "\\"),
             |p| p.to_string_lossy().replace('/', "\\"),
@@ -1212,7 +1215,10 @@ fn fast_ln_symlink<SE: ShellExtensions>(
 
     let probe = {
         let t = std::path::Path::new(&mapped_target);
-        if t.is_absolute() {
+        if t.is_absolute()
+            || t.has_root()
+            || matches!(t.components().next(), Some(std::path::Component::Prefix(_)))
+        {
             t.to_path_buf()
         } else {
             dst_path
@@ -1222,6 +1228,56 @@ fn fast_ln_symlink<SE: ShellExtensions>(
         }
     };
 
+    let backup_path = if let Ok(dst_meta) = dst_path.symlink_metadata() {
+        if !force {
+            return None;
+        }
+        // Real (non-symlink) directories must never be removed by `ln -sf` / `ln -sfT`.
+        if dst_meta.file_type().is_dir() {
+            let _ = writeln!(
+                context.stderr(),
+                "ln: cannot overwrite directory '{dst_display}'"
+            );
+            return Some(1);
+        }
+        // Refuse same-file self-overwrite (`ln -sf a a`) before touching the file.
+        if !dst_meta.file_type().is_symlink()
+            && probe
+                .symlink_metadata()
+                .is_ok_and(|m| !m.file_type().is_symlink())
+            && let (Ok(src_id), Ok(dst_id)) =
+                (probe.get_device_and_inode(), dst_path.get_device_and_inode())
+            && src_id == dst_id
+        {
+            let _ = writeln!(
+                context.stderr(),
+                "ln: '{target_raw}' and '{dst_display}' are the same file"
+            );
+            return Some(1);
+        }
+        let parent = dst_path
+            .parent()
+            .unwrap_or_else(|| context.shell.working_dir());
+        let fname = dst_path
+            .file_name()
+            .map_or_else(|| "link".to_owned(), |n| n.to_string_lossy().into_owned());
+        let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let bak = parent.join(format!(
+            ".{fname}.shill-ln-bak-{}-{seq}",
+            std::process::id()
+        ));
+        if let Err(e) = std::fs::rename(&dst_path, &bak) {
+            let _ = writeln!(
+                context.stderr(),
+                "ln: cannot remove '{dst_display}': {e}"
+            );
+            return Some(1);
+        }
+        Some(bak)
+    } else {
+        None
+    };
+
     let created = if probe.is_dir() {
         std::os::windows::fs::symlink_dir(&mapped_target, &dst_path)
     } else {
@@ -1229,8 +1285,26 @@ fn fast_ln_symlink<SE: ShellExtensions>(
     };
 
     match created {
-        Ok(()) => Some(0),
-        Err(_) => None,
+        Ok(()) => {
+            if let Some(bak) = backup_path {
+                let _ = if is_windows_dir_symlink(&bak) {
+                    std::fs::remove_dir(&bak)
+                } else {
+                    std::fs::remove_file(&bak)
+                };
+            }
+            Some(0)
+        }
+        Err(e) => {
+            if let Some(bak) = backup_path {
+                let _ = std::fs::rename(&bak, &dst_path);
+            }
+            let _ = writeln!(
+                context.stderr(),
+                "ln: failed to create symbolic link '{dst_display}': {e}"
+            );
+            Some(1)
+        }
     }
 }
 

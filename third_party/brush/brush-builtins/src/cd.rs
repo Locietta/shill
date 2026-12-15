@@ -83,7 +83,13 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for CdCommand {
             // shill: in physical mode (`cd -P`), resolve symlinks in the current working
             // directory before joining relative components like `..` (Win32 canonicalize
             // collapses `symlink/..` lexically first).
-            let physical_path = if target_dir.is_absolute() {
+            let is_rooted_or_prefixed = target_dir.is_absolute()
+                || target_dir.has_root()
+                || matches!(
+                    target_dir.components().next(),
+                    Some(std::path::Component::Prefix(_))
+                );
+            let physical_path = if is_rooted_or_prefixed {
                 context.shell.absolute_path(&target_dir)
             } else {
                 context

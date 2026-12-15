@@ -185,15 +185,11 @@ pub fn posix_system_command_name(name: &str) -> Option<&str> {
 
 impl crate::sys::fs::PathExt for Path {
     fn readable(&self) -> bool {
-        // shill: virtual `/dev/full` is readable (yields zero bytes).
-        self.exists() || is_dev_null_path(self) || is_dev_full_path(self)
+        self.exists()
     }
 
     fn writable(&self) -> bool {
-        // shill: virtual `/dev/null` and `/dev/full` are writable devices (writes to `/dev/full` return ENOSPC).
         self.metadata().is_ok_and(|m| !m.permissions().readonly())
-            || is_dev_null_path(self)
-            || is_dev_full_path(self)
     }
 
     fn executable(&self) -> bool {
@@ -215,8 +211,7 @@ impl crate::sys::fs::PathExt for Path {
 
     fn exists_and_is_char_device(&self) -> bool {
         // sill: the null device, which the shell opens as NUL (`try_open_special_file`).
-        // shill: plus virtual `/dev/full`.
-        is_dev_null_path(self) || is_dev_full_path(self)
+        is_dev_null_path(self)
     }
 
     fn exists_and_is_fifo(&self) -> bool {
@@ -404,9 +399,9 @@ pub fn open_null_file() -> Result<std::fs::File, error::Error> {
     Ok(f)
 }
 
-/// shill: matches only root-level `/dev/<name>`, `\dev\<name>`, or `<DRIVE>:/dev/<name>`,
+/// shill: matches only root-level `/dev/null`, `\dev\null`, or `<DRIVE>:/dev/null`,
 /// never nested project paths like `C:/repo/dev/null`.
-fn is_dev_special_path(path: &Path, name: &str) -> bool {
+fn is_dev_null_path(path: &Path) -> bool {
     let mut comps = path.components();
     match comps.next() {
         Some(std::path::Component::Prefix(_)) => {
@@ -421,40 +416,16 @@ fn is_dev_special_path(path: &Path, name: &str) -> bool {
         (comps.next(), comps.next(), comps.next()),
         (
             Some(std::path::Component::Normal(dev)),
-            Some(std::path::Component::Normal(leaf)),
+            Some(std::path::Component::Normal(null)),
             None
-        ) if dev.eq_ignore_ascii_case("dev") && leaf.eq_ignore_ascii_case(name)
+        ) if dev.eq_ignore_ascii_case("dev") && null.eq_ignore_ascii_case("null")
     )
 }
 
-fn is_dev_null_path(path: &Path) -> bool {
-    is_dev_special_path(path, "null")
-}
-
-fn is_dev_full_path(path: &Path) -> bool {
-    is_dev_special_path(path, "full")
-}
-
-/// shill: reports whether `path` is a platform-emulated special device (`/dev/null`, `/dev/full`).
-pub fn special_file_exists(path: &Path) -> bool {
-    is_dev_null_path(path) || is_dev_full_path(path)
-}
-
-/// Gives the platform an opportunity to handle a special file path (e.g. `/dev/null`, `/dev/full`).
-pub fn try_open_special_file(
-    path: &Path,
-) -> Option<Result<crate::openfiles::OpenFile, std::io::Error>> {
+/// Gives the platform an opportunity to handle a special file path (e.g. `/dev/null`).
+pub fn try_open_special_file(path: &Path) -> Option<Result<std::fs::File, std::io::Error>> {
     if is_dev_null_path(path) {
-        Some(
-            open_null_file()
-                .map(crate::openfiles::OpenFile::from)
-                .map_err(std::io::Error::other),
-        )
-    } else if is_dev_full_path(path) {
-        // shill: emulate `/dev/full` via an in-process stream that returns ENOSPC on write.
-        Some(Ok(crate::openfiles::OpenFile::Stream(Box::new(
-            crate::openfiles::DevFull,
-        ))))
+        Some(open_null_file().map_err(std::io::Error::other))
     } else {
         None
     }
@@ -965,20 +936,11 @@ mod tests {
     }
 
     #[test]
-    fn dev_full_virtual_device_emulation() {
-        use std::io::{Read as _, Write as _};
-
-        assert!(special_file_exists(Path::new("/dev/full")));
-        assert!(special_file_exists(Path::new(r"C:\dev\full")));
-        assert!(!special_file_exists(Path::new("C:/repo/dev/full")));
-
-        let mut file = try_open_special_file(Path::new("/dev/full"))
-            .expect("should match /dev/full")
-            .expect("should open /dev/full");
-        let mut buf = [1u8; 8];
-        assert_eq!(file.read(&mut buf).unwrap(), 8);
-        assert_eq!(buf, [0u8; 8]);
-        let err = file.write(b"x").unwrap_err();
-        assert_eq!(err.raw_os_error(), Some(112));
+    fn dev_full_is_not_intercepted_on_windows() {
+        // shill: Windows has no native `/dev/full` kernel device; never shadow real paths
+        // like `C:\dev\full` or lie to external programs.
+        assert!(try_open_special_file(Path::new("/dev/full")).is_none());
+        assert!(try_open_special_file(Path::new(r"C:\dev\full")).is_none());
+        assert!(try_open_special_file(Path::new("/dev/null")).is_some());
     }
 }

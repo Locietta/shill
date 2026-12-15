@@ -74,7 +74,16 @@ fn compose_std_command(command: LaunchRequest) -> std::io::Result<std::process::
     // sill: a `#!` script starts as its interpreter with the script's path.
     #[cfg(windows)]
     let command = shebang_launch(command)?;
-    let mut cmd = std::process::Command::new(commands::native_program_path(&command.program));
+    // shill: Win32 CreateProcessW resolves a relative lpApplicationName against the parent's
+    // OS CWD instead of `cmd.current_dir(command.working_dir)`. Resolve relative program paths
+    // against `command.working_dir` (e.g. `cd tools && PATH=. && env.exe`) while keeping
+    // user-visible `$_` and lookup paths relative.
+    let launch_program = if command.program.is_relative() {
+        command.working_dir.join(&command.program)
+    } else {
+        command.program.clone()
+    };
+    let mut cmd = std::process::Command::new(commands::native_program_path(&launch_program));
 
     // Override argv[0].
     // NOTE: Not supported on all platforms.
@@ -82,7 +91,7 @@ fn compose_std_command(command: LaunchRequest) -> std::io::Result<std::process::
     // sill: the folder first: `push_args` looks there for `cmd /c NAME.bat`.
     cmd.current_dir(command.working_dir);
     // sill: platform-specific argument encoding (see `push_args`).
-    commands::push_args(&mut cmd, &command.program, command.args)?;
+    commands::push_args(&mut cmd, &launch_program, command.args)?;
     // sill: without a console of the shell's own (sill creates an invisible one where
     // Windows allows; see crates/shill `console`), each console program would get a new
     // console with a window. Start it with a hidden one instead.

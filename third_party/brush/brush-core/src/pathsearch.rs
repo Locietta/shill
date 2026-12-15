@@ -86,6 +86,8 @@ pub(crate) struct ExecutablePathPrefixSearch<PI> {
     queued_items: VecDeque<PathBuf>,
     filename_prefix: String,
     case_insensitive: bool,
+    // shill: virtual shell working directory for reading relative/empty PATH entries after `cd`.
+    working_dir: Option<PathBuf>,
 }
 
 impl<PI> Iterator for ExecutablePathPrefixSearch<PI>
@@ -101,7 +103,22 @@ where
         }
 
         while let Some(path) = self.paths.pop_front() {
-            let path = PathBuf::from(path.as_ref());
+            let dir = path.as_ref();
+            // shill: POSIX empty PATH entry means `.`; resolve relative entries against shell CWD.
+            let dir = if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir
+            };
+            let path = if dir.is_relative() {
+                if let Some(wd) = &self.working_dir {
+                    wd.join(dir)
+                } else {
+                    dir.to_path_buf()
+                }
+            } else {
+                dir.to_path_buf()
+            };
 
             if let Ok(readdir) = path.read_dir() {
                 for entry in readdir.flatten() {
@@ -257,6 +274,7 @@ pub(crate) fn search_for_executable_with_prefix<P, PI>(
     paths: P,
     filename_prefix: &str,
     case_insensitive: bool,
+    working_dir: Option<PathBuf>,
 ) -> ExecutablePathPrefixSearch<PI>
 where
     P: Iterator<Item = PI>,
@@ -273,6 +291,7 @@ where
         queued_items: VecDeque::new(),
         filename_prefix: stored_prefix,
         case_insensitive,
+        working_dir,
     }
 }
 

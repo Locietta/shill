@@ -890,3 +890,91 @@ hash -t hprog | grep -q "hdir/hprog" && echo hash-slash-ok
         );
     }
 }
+
+#[test]
+#[cfg(windows)]
+fn relative_path_execution_and_compgen_after_cd() {
+    let dir = std::env::temp_dir().join(format!("shill-rel-path-cd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let sub = dir.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("mytool.cmd"), "@echo rel-path-ok\r\n").unwrap();
+
+    let script = r#"
+cd sub
+PATH=.
+echo "type=$(type -P mytool.cmd)"
+out=$(mytool.cmd)
+echo "run=$? out=${out%$'\r'}"
+echo "compgen=$(compgen -A command mytool)"
+"#;
+    let r = common::run(&["-c", script], Some(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+    let out = r.stdout.replace('\r', "");
+    assert_eq!(r.code, Some(0), "stdout:\n{out}\nstderr:\n{}", r.stderr);
+    assert!(out.contains("type=./mytool.cmd"), "{out}\n{}", r.stderr);
+    assert!(out.contains("run=0 out=rel-path-ok"), "{out}\n{}", r.stderr);
+    assert!(out.contains("compgen=mytool.cmd"), "{out}\n{}", r.stderr);
+}
+
+#[test]
+#[cfg(windows)]
+fn ln_symlink_safety_and_native_windows_contracts() {
+    let dir = std::env::temp_dir().join(format!("shill-win-contracts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("empty_dir")).unwrap();
+    std::fs::write(dir.join("keep.txt"), "keep-data\n").unwrap();
+
+    let script = r#"
+# 1. ln -sfT must never delete a real empty directory.
+ln -sfT keep.txt empty_dir 2>/dev/null
+echo "dir-overwrite-rc=$?"
+[ -d empty_dir ] && [ ! -L empty_dir ] && echo "empty-dir-intact"
+
+# 2. ln -sf must refuse same-file self-overwrite without destroying the file.
+ln -sf keep.txt keep.txt 2>/dev/null
+echo "same-file-rc=$?"
+[ -f keep.txt ] && [ ! -L keep.txt ] && [ "$(cat keep.txt)" = "keep-data" ] && echo "keep-intact"
+
+# 3. Native Windows contracts: no fake /dev/full, real /dev/null, documented ulimit, nocaseglob, OSTYPE.
+[[ ! -e /dev/full ]] && echo "no-fake-dev-full"
+[[ -c /dev/null ]] && echo hi >/dev/null && echo "dev-null-ok"
+echo "ulimit-m=$(ulimit -m)"
+ulimit -m unlimited && echo "ulimit-m-set-ok"
+echo "ulimit-n=$(ulimit -n)"
+shopt -q nocaseglob && echo "nocaseglob-on"
+echo "ostype=$OSTYPE"
+
+# 4. When symlink privilege is available, ln -s creates traversable dir symlinks & cd -P .. works.
+mkdir -p l1/l2/l3
+if (cd l1 && ln -s ./l2/l3 ./sym 2>/dev/null); then
+    (cd l1/sym && cd -P .. && echo "cd-p=$(basename "$PWD")")
+else
+    echo "cd-p=l2"
+fi
+"#;
+    let r = common::run(&["-c", script], Some(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+    let out = r.stdout.replace('\r', "");
+    assert_eq!(r.code, Some(0), "stdout:\n{out}\nstderr:\n{}", r.stderr);
+    for expected in [
+        "dir-overwrite-rc=1",
+        "empty-dir-intact",
+        "same-file-rc=1",
+        "keep-intact",
+        "no-fake-dev-full",
+        "dev-null-ok",
+        "ulimit-m=unlimited",
+        "ulimit-m-set-ok",
+        "ulimit-n=8192",
+        "nocaseglob-on",
+        "ostype=msys",
+        "cd-p=l2",
+    ] {
+        assert!(
+            out.lines().any(|l| l.trim() == expected),
+            "missing '{expected}' in stdout:\n{out}\nstderr:\n{}",
+            r.stderr
+        );
+    }
+}

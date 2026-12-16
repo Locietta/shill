@@ -63,7 +63,7 @@ pub(crate) fn normalize_path(path: &Path) -> String {
     normalize_path_str(&display_path(&resolved))
 }
 
-fn normalize_path_str(raw: &str) -> String {
+pub(crate) fn normalize_path_str(raw: &str) -> String {
     let slashed = raw.replace('\\', "/");
     let stripped = strip_verbatim_prefix(&slashed);
     let trimmed = stripped.trim_end_matches('/');

@@ -978,3 +978,167 @@ fi
         );
     }
 }
+
+#[test]
+#[cfg(windows)]
+fn scoop_current_junction_preferred_on_path_and_deduplicated() {
+    use std::process::{Command, Stdio};
+
+    let root_raw = std::env::temp_dir().join(format!("shill-scoop-path-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root_raw);
+    std::fs::create_dir_all(&root_raw).unwrap();
+    let root = {
+        let canon = std::fs::canonicalize(&root_raw).unwrap();
+        let s = canon.to_string_lossy();
+        std::path::PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s))
+    };
+    let versioned = root.join("0.9.9");
+    let tools = versioned.join("tools");
+    let current = root.join("current");
+    let competing = root.join("competing");
+    std::fs::create_dir_all(&tools).unwrap();
+    std::fs::create_dir_all(&competing).unwrap();
+    std::fs::write(competing.join("bash.exe"), b"").unwrap();
+
+    let src_exe = std::path::Path::new(env!("CARGO_BIN_EXE_shill"));
+    let dst_exe = versioned.join("bash.exe");
+    if std::fs::hard_link(src_exe, &dst_exe).is_err() {
+        std::fs::copy(src_exe, &dst_exe).unwrap();
+    }
+
+    let mklink = Command::new("cmd.exe")
+        .args([
+            "/d",
+            "/c",
+            "mklink",
+            "/J",
+            &current.to_string_lossy(),
+            &versioned.to_string_lossy(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("spawn cmd mklink /J");
+    assert!(mklink.success(), "mklink /J failed");
+
+    let run_probe = |exe: &std::path::Path, path_env: &str| -> (String, String) {
+        let output = Command::new(exe)
+            .args([
+                "--norc",
+                "--noprofile",
+                "-c",
+                r#"printf 'PATH=%s\nTOOLS=%s\n' "$PATH" "$SHILL_TOOLS_DIR""#,
+            ])
+            .env("PATH", path_env)
+            .env_remove("SHILL_TOOLS_DIR")
+            .env_remove("SHILL_NO_TOOLS")
+            .stdin(Stdio::null())
+            .output()
+            .expect("spawn scoop shill");
+        assert!(
+            output.status.success(),
+            "probe failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8_lossy(&output.stdout).replace('\r', "");
+        let mut path_val = String::new();
+        let mut tools_val = String::new();
+        for line in text.lines() {
+            if let Some(v) = line.strip_prefix("PATH=") {
+                path_val = v.to_owned();
+            } else if let Some(v) = line.strip_prefix("TOOLS=") {
+                tools_val = v.to_owned();
+            }
+        }
+        (path_val, tools_val)
+    };
+
+    let current_exe = current.join("bash.exe");
+    let current_posix = {
+        let s = current.to_string_lossy().replace('\\', "/");
+        if let Some((drive, rest)) = s.split_once(':') {
+            format!("/{}{}", drive.to_ascii_lowercase(), rest)
+        } else {
+            s
+        }
+    };
+    let current_tools_posix = format!("{current_posix}/tools");
+
+    // 1. Launched through `current\bash.exe` with clean PATH: prepends `current` + `current/tools`, never `0.9.9`.
+    let (p1, t1) = run_probe(&current_exe, r"C:\Windows\System32");
+    let entries1: Vec<&str> = p1.split(':').collect();
+    assert!(
+        entries1[0].eq_ignore_ascii_case(&current_posix),
+        "expected current first, got: {p1}"
+    );
+    assert!(
+        entries1[1].eq_ignore_ascii_case(&current_tools_posix),
+        "expected current/tools second, got: {p1}"
+    );
+    assert!(
+        !p1.to_ascii_lowercase().contains("0.9.9"),
+        "versioned dir leaked into PATH: {p1}"
+    );
+    assert!(
+        t1.to_ascii_lowercase().ends_with(r"\current\tools"),
+        "SHILL_TOOLS_DIR should use current: {t1}"
+    );
+
+    // 2. Launched directly through `0.9.9\bash.exe`: still prefers `current` over `0.9.9`.
+    let (p2, t2) = run_probe(&dst_exe, r"C:\Windows\System32");
+    assert!(
+        !p2.to_ascii_lowercase().contains("0.9.9"),
+        "versioned dir leaked when launched directly: {p2}"
+    );
+    assert!(
+        t2.to_ascii_lowercase().ends_with(r"\current\tools"),
+        "SHILL_TOOLS_DIR should use current: {t2}"
+    );
+
+    // 3. `current` already present on PATH (with trailing backslash) ahead of System32: deduplicated.
+    let preset = format!(r"{}\;C:\Windows\System32", current.display());
+    let (p3, _) = run_probe(&current_exe, &preset);
+    let current_count = p3
+        .split(':')
+        .filter(|e| e.trim_end_matches('/').eq_ignore_ascii_case(&current_posix))
+        .count();
+    assert_eq!(
+        current_count, 1,
+        "expected deduplicated current in PATH: {p3}"
+    );
+    assert!(!p3.to_ascii_lowercase().contains("0.9.9"), "PATH: {p3}");
+
+    // 4. `current` present AFTER a competing bash.exe: hoisted to front without duplicate.
+    let shadowed = format!(r"{};{}", competing.display(), current.display());
+    let (p4, _) = run_probe(&current_exe, &shadowed);
+    let entries4: Vec<&str> = p4.split(':').collect();
+    assert!(
+        entries4[0].eq_ignore_ascii_case(&current_posix),
+        "expected hoisted current first, got: {p4}"
+    );
+    let current_count4 = entries4
+        .iter()
+        .filter(|e| e.trim_end_matches('/').eq_ignore_ascii_case(&current_posix))
+        .count();
+    assert_eq!(current_count4, 1, "expected no duplicate after hoist: {p4}");
+
+    // 5. Inherited versioned `0.9.9` entries are replaced by unversioned `current`.
+    let inherited_versioned = format!(
+        r"{};{};C:\Windows\System32",
+        versioned.display(),
+        tools.display()
+    );
+    let (p5, _) = run_probe(&current_exe, &inherited_versioned);
+    assert!(
+        !p5.to_ascii_lowercase().contains("0.9.9"),
+        "stale versioned entries not stripped: {p5}"
+    );
+    assert!(
+        p5.split(':')
+            .next()
+            .is_some_and(|e| e.eq_ignore_ascii_case(&current_posix)),
+        "expected current first after replacing versioned PATH: {p5}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

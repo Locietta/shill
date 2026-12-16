@@ -384,48 +384,131 @@ mod console {
 /// live in `tools\` beside the executable. The coreutils are built in.
 #[cfg(windows)]
 mod tools {
-    use std::ffi::OsString;
-    use std::path::PathBuf;
+    use std::ffi::{OsStr, OsString};
+    use std::path::{Path, PathBuf};
 
-    /// Puts `<exe dir>\tools` first on `PATH`, so the bundled tools are the ones every
-    /// command finds: deterministic GNU-style behaviour whatever else is installed
-    /// (e.g. Git's MSYS tools, which re-parse their command lines). It's visible in
-    /// `$PATH`, and `SHILL_NO_TOOLS=1` turns it off.
+    /// Puts shill's directory and `<exe dir>\tools` first on `PATH`, so `bash script.sh`,
+    /// `#!/bin/bash`, and the bundled tools are deterministic whatever else is installed
+    /// (e.g. Git's MSYS tools, or WSL's launcher). Under Scoop, prefers the unversioned
+    /// `..\current` directory over the resolved `<version>` directory so tools like Bazel
+    /// see a stable `PATH` across upgrades and agree with `BAZEL_SH` / system `PATH`.
+    /// `SHILL_NO_TOOLS=1` turns off adding `tools\` and setting `SHILL_TOOLS_DIR`.
     pub(crate) fn put_tools_dir_on_path() {
-        let mut dirs = vec![];
-        // shill's own directory first, so `bash script.sh` and `#!/bin/bash` run shill, not
-        // whatever other bash.exe is on PATH (Git's, or WSL's launcher).
-        if let Some(exe_dir) = real_exe().and_then(|e| e.parent().map(PathBuf::from)) {
-            dirs.push(exe_dir);
+        let Some((install_dir, real_dir)) = resolve_install_dirs() else {
+            return;
+        };
+
+        let mut dirs = vec![install_dir.clone()];
+        let mut stale = Vec::new();
+        if normalized_key(&install_dir) != normalized_key(&real_dir) {
+            stale.push(real_dir.clone());
         }
+
         let no_tools = super::util::env_flag("NO_TOOLS");
-        if !no_tools && let Some(dir) = tools_dir() {
+        if !no_tools && let Some(dir) = tools_dir(&install_dir) {
             // SAFETY: called first thing in `main`, before the shell starts any threads.
             unsafe {
                 std::env::set_var("SHILL_TOOLS_DIR", &dir);
             }
             dirs.push(dir);
+            if !stale.is_empty() {
+                stale.push(real_dir.join("tools"));
+            }
         }
 
         let current = std::env::var_os("PATH").unwrap_or_default();
-        let present: Vec<PathBuf> = std::env::split_paths(&current).collect();
-        let mut path = OsString::new();
-        for dir in dirs {
-            if present
+        if let Some(updated) = build_updated_path(&current, &dirs, &stale, dir_has_bash) {
+            // SAFETY: called first thing in `main`, before the shell starts any threads.
+            unsafe { std::env::set_var("PATH", updated) };
+        }
+    }
+
+    fn dir_has_bash(dir: &Path) -> bool {
+        !dir.as_os_str().is_empty() && dir.join("bash.exe").is_file()
+    }
+
+    fn normalized_key(path: &Path) -> String {
+        super::util::normalize_path_str(&path.to_string_lossy())
+    }
+
+    /// Computes the updated `PATH` value, or `None` if `current` already satisfies `dirs`
+    /// without redundant versioned aliases.
+    fn build_updated_path(
+        current: &OsStr,
+        dirs: &[PathBuf],
+        stale: &[PathBuf],
+        has_bash: impl Fn(&Path) -> bool,
+    ) -> Option<OsString> {
+        let present: Vec<PathBuf> = if current.is_empty() {
+            Vec::new()
+        } else {
+            std::env::split_paths(current).collect()
+        };
+        let present_keys: Vec<String> = present.iter().map(|p| normalized_key(p)).collect();
+        let stale_keys: Vec<String> = stale.iter().map(|p| normalized_key(p)).collect();
+
+        // If shill's own directory is already on PATH, only hoist it to the front when an
+        // earlier entry provides a competing bash.exe (e.g. WSL in System32 or Git Bash).
+        let hoist_exe = dirs.first().is_some_and(|dir| {
+            let key = normalized_key(dir);
+            present_keys
                 .iter()
-                .any(|p| p.as_os_str().eq_ignore_ascii_case(dir.as_os_str()))
-            {
+                .position(|p| p == &key)
+                .is_some_and(|idx| present[..idx].iter().any(|p| has_bash(p)))
+        });
+
+        let mut to_prepend = Vec::new();
+        let mut drop_keys = stale_keys;
+        for (i, dir) in dirs.iter().enumerate() {
+            let key = normalized_key(dir);
+            let already_present = present_keys.iter().any(|p| p == &key);
+            if i == 0 && hoist_exe {
+                to_prepend.push(dir.clone());
+                drop_keys.push(key);
+            } else if !already_present {
+                to_prepend.push(dir.clone());
+            }
+        }
+
+        let has_dropped = present_keys
+            .iter()
+            .any(|p| drop_keys.iter().any(|d| d == p));
+        if to_prepend.is_empty() && !has_dropped {
+            return None;
+        }
+
+        if !has_dropped {
+            let mut out = OsString::new();
+            for (idx, dir) in to_prepend.iter().enumerate() {
+                if idx > 0 {
+                    out.push(";");
+                }
+                out.push(dir.as_os_str());
+            }
+            if !current.is_empty() {
+                out.push(";");
+                out.push(current);
+            }
+            return Some(out);
+        }
+
+        let mut rebuilt: Vec<PathBuf> = to_prepend;
+        for (entry, key) in present.into_iter().zip(present_keys) {
+            if drop_keys.iter().any(|d| d == &key) {
                 continue;
             }
-            path.push(dir.as_os_str());
-            path.push(";");
+            rebuilt.push(entry);
         }
-        if path.is_empty() {
-            return;
-        }
-        path.push(&current);
-        // SAFETY: called first thing in `main`, before the shell starts any threads.
-        unsafe { std::env::set_var("PATH", path) };
+        std::env::join_paths(&rebuilt).ok().or_else(|| {
+            let mut out = OsString::new();
+            for (idx, p) in rebuilt.iter().enumerate() {
+                if idx > 0 {
+                    out.push(";");
+                }
+                out.push(p.as_os_str());
+            }
+            Some(out)
+        })
     }
 
     /// `/tmp` in shill is what Windows makes of it: `\tmp` on the current drive, the same
@@ -454,21 +537,242 @@ mod tools {
         REAL_EXE
             .get_or_init(|| {
                 let exe = std::env::current_exe().ok()?;
-                let Ok(real) = std::fs::canonicalize(&exe) else {
-                    return Some(exe);
-                };
-                let real = real.to_string_lossy();
-                Some(PathBuf::from(
-                    super::util::strip_verbatim_prefix(&real).into_owned(),
-                ))
+                Some(resolve_real_exe(&exe))
             })
             .clone()
     }
 
-    fn tools_dir() -> Option<PathBuf> {
-        let exe = real_exe()?;
-        let dir = exe.parent()?.join("tools");
+    fn resolve_real_exe(exe: &Path) -> PathBuf {
+        let Ok(real) = std::fs::canonicalize(exe) else {
+            return exe.to_path_buf();
+        };
+        let real = real.to_string_lossy();
+        PathBuf::from(super::util::strip_verbatim_prefix(&real).into_owned())
+    }
+
+    /// Returns `(preferred_install_dir, canonical_real_dir)` for the current executable.
+    fn resolve_install_dirs() -> Option<(PathBuf, PathBuf)> {
+        let real_dir = real_exe()?.parent()?.to_path_buf();
+        let install_dir = prefer_scoop_current(&real_dir);
+        Some((install_dir, real_dir))
+    }
+
+    /// Under Scoop (`<scoop>\apps\shill\current` -> `<scoop>\apps\shill\<version>`), prefer the
+    /// unversioned `current` junction/symlink over the resolved versioned directory.
+    fn prefer_scoop_current(real_dir: &Path) -> PathBuf {
+        let Some(parent) = real_dir.parent() else {
+            return real_dir.to_path_buf();
+        };
+        if real_dir
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("current"))
+        {
+            return real_dir.to_path_buf();
+        }
+        let candidate = parent.join("current");
+        // Scoop creates `current` as an NTFS junction (or directory symlink). On Windows,
+        // `std::fs::read_link` succeeds for both junctions and symlinks (unlike
+        // `FileType::is_symlink`, which is false for junctions).
+        if std::fs::read_link(&candidate).is_ok()
+            && candidate.is_dir()
+            && super::util::normalize_path(&candidate) == super::util::normalize_path(real_dir)
+        {
+            return candidate;
+        }
+        real_dir.to_path_buf()
+    }
+
+    fn tools_dir(exe_dir: &Path) -> Option<PathBuf> {
+        let dir = exe_dir.join("tools");
         dir.is_dir().then_some(dir)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::process::Command;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+
+        struct TempDir(PathBuf);
+
+        impl TempDir {
+            fn new(prefix: &str) -> Self {
+                let n = SEQ.fetch_add(1, Ordering::Relaxed);
+                let path = super::super::util::long_temp_dir()
+                    .join(format!("shill-tools-{prefix}-{}-{n}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&path);
+                std::fs::create_dir_all(&path).unwrap();
+                let canon = resolve_real_exe(&path);
+                Self(canon)
+            }
+        }
+
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn create_junction(link: &Path, target: &Path) {
+            let status = Command::new("cmd.exe")
+                .args([
+                    "/d",
+                    "/c",
+                    "mklink",
+                    "/J",
+                    &link.to_string_lossy(),
+                    &target.to_string_lossy(),
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("spawn cmd mklink /J");
+            assert!(
+                status.success(),
+                "mklink /J failed for {link:?} -> {target:?}"
+            );
+        }
+
+        #[test]
+        fn prefer_scoop_current_uses_junction_pointing_to_version_dir() {
+            let root = TempDir::new("scoop-junction");
+            let versioned = root.0.join("0.8.2");
+            let current = root.0.join("current");
+            std::fs::create_dir_all(versioned.join("tools")).unwrap();
+            std::fs::write(versioned.join("bash.exe"), b"").unwrap();
+            create_junction(&current, &versioned);
+
+            let real_dir = resolve_real_exe(&current.join("bash.exe"))
+                .parent()
+                .unwrap()
+                .to_path_buf();
+            let canon_versioned = resolve_real_exe(&versioned);
+            assert_eq!(real_dir, canon_versioned);
+            assert_eq!(prefer_scoop_current(&real_dir), current);
+            assert_eq!(tools_dir(&current), Some(current.join("tools")));
+        }
+
+        #[test]
+        fn prefer_scoop_current_ignores_plain_dir_or_different_target() {
+            let root = TempDir::new("scoop-mismatch");
+            let v1 = root.0.join("0.8.1");
+            let v2 = root.0.join("0.8.2");
+            let current = root.0.join("current");
+            std::fs::create_dir_all(&v1).unwrap();
+            std::fs::create_dir_all(&v2).unwrap();
+
+            // Plain directory named `current` (not a junction/symlink) must not be used.
+            std::fs::create_dir_all(&current).unwrap();
+            assert_eq!(prefer_scoop_current(&v1), v1);
+            std::fs::remove_dir(&current).unwrap();
+
+            // Junction pointing to v2 must not rewrite an explicit v1 invocation.
+            create_junction(&current, &v2);
+            let canon_v1 = resolve_real_exe(&v1);
+            let canon_v2 = resolve_real_exe(&v2);
+            assert_eq!(prefer_scoop_current(&canon_v1), canon_v1);
+            assert_eq!(prefer_scoop_current(&canon_v2), current);
+        }
+
+        #[test]
+        fn build_updated_path_prepends_and_deduplicates_normalized_entries() {
+            let current_dir = PathBuf::from(r"D:\Scoop\apps\shill\current");
+            let current_tools = current_dir.join("tools");
+            let stale_dir = PathBuf::from(r"D:\Scoop\apps\shill\0.8.2");
+            let stale_tools = stale_dir.join("tools");
+            let dirs = [current_dir.clone(), current_tools.clone()];
+            let stale = [stale_dir.clone(), stale_tools.clone()];
+
+            // 1. Neither present -> both prepended.
+            let out = build_updated_path(
+                OsStr::new(r"C:\Windows\System32;C:\Tools"),
+                &dirs,
+                &stale,
+                |_| false,
+            )
+            .unwrap();
+            assert_eq!(
+                out,
+                OsStr::new(
+                    r"D:\Scoop\apps\shill\current;D:\Scoop\apps\shill\current\tools;C:\Windows\System32;C:\Tools"
+                )
+            );
+
+            // 2. Already present (with trailing slash / forward slashes / different case) -> no-op.
+            assert_eq!(
+                build_updated_path(
+                    OsStr::new(
+                        r"d:/scoop/apps/shill/current/;D:\Scoop\apps\shill\current\tools\;C:\Windows\System32"
+                    ),
+                    &dirs,
+                    &stale,
+                    |_| false,
+                ),
+                None
+            );
+
+            // 3. `current` already present ahead of any bash.exe -> only `current\tools` prepended.
+            let out = build_updated_path(
+                OsStr::new(r"C:\CUDA\bin;D:\Scoop\apps\shill\current\;C:\Windows\System32"),
+                &dirs,
+                &stale,
+                |p| {
+                    p.to_string_lossy()
+                        .eq_ignore_ascii_case(r"C:\Windows\System32")
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                out,
+                OsStr::new(
+                    r"D:\Scoop\apps\shill\current\tools;C:\CUDA\bin;D:\Scoop\apps\shill\current\;C:\Windows\System32"
+                )
+            );
+
+            // 4. `current` present AFTER a competing bash.exe -> hoisted to front without duplicate.
+            let out = build_updated_path(
+                OsStr::new(r"C:\Windows\System32;D:\Scoop\apps\shill\current;C:\Tools"),
+                &dirs,
+                &stale,
+                |p| {
+                    p.to_string_lossy()
+                        .eq_ignore_ascii_case(r"C:\Windows\System32")
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                out,
+                OsStr::new(
+                    r"D:\Scoop\apps\shill\current;D:\Scoop\apps\shill\current\tools;C:\Windows\System32;C:\Tools"
+                )
+            );
+
+            // 5. Inherited versioned `0.8.2` entries are replaced by unversioned `current`.
+            let out = build_updated_path(
+                OsStr::new(
+                    r"D:\Scoop\apps\shill\0.8.2;D:\Scoop\apps\shill\0.8.2\tools;C:\Windows\System32"
+                ),
+                &dirs,
+                &stale,
+                |_| false,
+            )
+            .unwrap();
+            assert_eq!(
+                out,
+                OsStr::new(
+                    r"D:\Scoop\apps\shill\current;D:\Scoop\apps\shill\current\tools;C:\Windows\System32"
+                )
+            );
+
+            // 6. Empty PATH produces no trailing semicolon.
+            let out = build_updated_path(OsStr::new(""), &dirs, &stale, |_| false).unwrap();
+            assert_eq!(
+                out,
+                OsStr::new(r"D:\Scoop\apps\shill\current;D:\Scoop\apps\shill\current\tools")
+            );
+        }
     }
 }
 

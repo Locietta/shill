@@ -12,6 +12,20 @@ def version(value):
     return tuple(map(int, value.split(".")))
 
 
+def _validate_manifest_layout(manifest, asset):
+    """Ensure the manifest keeps the unversioned Scoop `current\\` layout intact."""
+    extract_dir = asset.get("extract_dir", manifest.get("extract_dir"))
+    if extract_dir != "shill":
+        raise ValueError(f"expected extract_dir 'shill', got {extract_dir!r}")
+    bins = manifest.get("bin", [])
+    has_shill_shim = any(
+        isinstance(entry, list) and len(entry) >= 2 and entry[0] == "bash.exe" and entry[1] == "shill"
+        for entry in bins
+    )
+    if not has_shill_shim:
+        raise ValueError("expected bin entry aliasing bash.exe to shill")
+
+
 def update(path, tag, sha256):
     if not tag.startswith("v") or not re.fullmatch("[0-9a-f]{64}", sha256):
         raise ValueError("invalid release tag or SHA-256")
@@ -21,9 +35,10 @@ def update(path, tag, sha256):
         print("Skipping older release")
         return
     asset = manifest["architecture"]["64bit"]
+    _validate_manifest_layout(manifest, asset)
     url = f"https://github.com/Locietta/shill/releases/download/{tag}/shill-windows-x64.zip"
     if current == new:
-        if asset["hash"] != sha256 or asset["url"] != url:
+        if asset["hash"].lower() != sha256 or asset["url"] != url:
             raise ValueError("published manifest differs for this version")
         return
     manifest["version"] = tag[1:]

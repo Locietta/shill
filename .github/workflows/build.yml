@@ -191,6 +191,8 @@ jobs:
           & (Join-Path $dest "shill.exe") --version
           if ($LASTEXITCODE -ne 0) { throw "installed shill.exe failed" }
           & ./tests/antigravity-install.ps1 -Zip dist\shill-windows-x64.zip
+          python -m unittest tests/test_update_sniffer.py
+          if ($LASTEXITCODE -ne 0) { throw "update-sniffer unit tests failed" }
       - name: Distribution checks (no Git on PATH)
         shell: pwsh
         run: |
@@ -340,11 +342,18 @@ jobs:
         env:
           SHA256: ${{ needs.release.outputs.sha256 }}
         run: |
-          python3 scripts/update-sniffer.py sniffer/bucket/shill.json "$GITHUB_REF_NAME" "$SHA256"
-          cd sniffer
-          git add -- bucket/shill.json
-          if git diff --cached --quiet; then exit 0; fi
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git commit -m "shill: Update to ${GITHUB_REF_NAME#v}"
-          git push origin HEAD:master
+          python3 -m unittest tests/test_update_sniffer.py
+          for attempt in 1 2 3; do
+            git -C sniffer fetch origin master
+            git -C sniffer reset --hard FETCH_HEAD
+            python3 scripts/update-sniffer.py sniffer/bucket/shill.json "$GITHUB_REF_NAME" "$SHA256"
+            git -C sniffer add -- bucket/shill.json
+            if git -C sniffer diff --cached --quiet; then exit 0; fi
+            git -C sniffer config user.name 'github-actions[bot]'
+            git -C sniffer config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git -C sniffer commit -m "shill: Update to ${GITHUB_REF_NAME#v}"
+            if git -C sniffer push origin HEAD:master; then exit 0; fi
+            echo "Push attempt $attempt failed; retrying after refresh..."
+            sleep 2
+          done
+          exit 1

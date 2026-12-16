@@ -94,6 +94,16 @@ The installer preserves an explicit background setting. Pass `-AntigravityWaitBa
 
 To check overlap, start `sleep 30 && echo done` with `run_in_background: true`, call `bash_wait` for that job, then request an independent `bash` call with `echo ready` while the wait is pending. Compare the tool timestamps with each setting in a fresh agy runtime. Check that `ready` arrives before the wait finishes and that the wait delivers `done` exactly once. Keep the same `session` on all calls from one agent. An ACP runtime can share a shill process across sessions, and a process-wide thread ID cannot distinguish those callers.
 
+- **Permissions (non-Turbo presets):** On Antigravity's default `Request Review` and `Auto` permission presets, all MCP tools prompt for approval by default — including read-only `bash_wait`, `bash_snapshot`, and `bash_output`. Add Antigravity allow rules for `mcp(shill/*)`, or allow read-only tools via `mcp(shill/bash_wait)`, `mcp(shill/bash_snapshot)`, and `mcp(shill/bash_output)`.
+- **Terminal sandbox:** Antigravity's Windows Terminal Sandbox (AppContainer) only sandboxes built-in `run_command`, not local stdio MCP servers like `shill`.
+- **Hook cooperation:** `shill --hook stop` yields automatically when Antigravity already has active native background tasks (`fullyIdle: false`, such as backgrounded `bash_wait`) and skips untracked parent jobs inside subagents (`rootConversationId`).
+- **Preferring `shill` over `run_command` (`~/.gemini/GEMINI.md`):** Because eager tool loading does not inject `instructions.md`, fresh `-Antigravity` installs benefit from a one-line preference rule in `~/.gemini/GEMINI.md` so Antigravity prefers `shill`'s `bash` tool over built-in `run_command` (PowerShell):
+
+  ```markdown
+  ## Shell
+  - Prefer the `shill` MCP `bash` tool over built-in `run_command` (PowerShell) for shell commands.
+  ```
+
 ### MCP Tools (`bash.exe --mcp`)
 
 All tools reject unknown arguments loudly; job IDs (`FlexibleJobId`) accept `3`, `"3"`, or `"%3"`.

@@ -13327,7 +13327,7 @@
   },
   "prompt.yaml::Date format with year": {
    "status": 0,
-   "stdout": "Date format with year: 'Tue Dec 15{%Y}'\n",
+   "stdout": "Date format with year: '<DATE>{%Y}'\n",
    "stderr": ""
   },
   "prompt.yaml::Time format: A": {

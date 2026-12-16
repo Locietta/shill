@@ -6,6 +6,7 @@
 - Improve concurrent command scheduling and add optional queue and worker metrics. The default isolated command limit remains 16.
 - Enable parallel Codex dispatch and native Antigravity background waits in the Windows installer. Preserve explicit agy settings, migrate legacy hooks and allow 660 seconds for long tool calls.
 - Add `bash_snapshot` for inline job checks when the host backgrounds `bash_wait`. Existing zero-time waits remain supported.
+- Make Antigravity hooks cooperate with native background tasks (`fullyIdle`) and subagents (`rootConversationId`), add LRU idle eviction for named sessions, align eager MCP tool descriptions with `bash_snapshot`, and normalize dynamic `\d` date output in the GNU Bash 5.3 golden compat fixture.
 
 ## 0.8.1 (2026-12-15)
 

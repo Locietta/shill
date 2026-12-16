@@ -1626,3 +1626,132 @@ fn configured_capacity_and_queue_metrics() {
         "{data}"
     );
 }
+
+#[test]
+fn advertised_tool_descriptions_and_schemas_match_eager_mode() {
+    let dir = TempDir::new("eager-schemas");
+    let mut c = Client::start(dir.path());
+    let tools = c.request("tools/list", &json!({}));
+    let list = tools["tools"].as_array().unwrap();
+
+    let bash_tool = list.iter().find(|t| t["name"] == "bash").unwrap();
+    let bash_desc = bash_tool["description"].as_str().unwrap();
+    for needle in ["C:/x", "/c/x", "msvc-env", "bash_snapshot", "session"] {
+        assert!(
+            bash_desc.contains(needle),
+            "bash description missing {needle:?}: {bash_desc}"
+        );
+    }
+
+    let wait_tool = list.iter().find(|t| t["name"] == "bash_wait").unwrap();
+    let wait_desc = wait_tool["description"].as_str().unwrap();
+    assert!(
+        wait_desc.contains("bash_snapshot"),
+        "bash_wait description should point to bash_snapshot: {wait_desc}"
+    );
+
+    let include_daemons_desc =
+        wait_tool["inputSchema"]["properties"]["include_daemons"]["description"]
+            .as_str()
+            .unwrap();
+    assert!(
+        include_daemons_desc.contains("bash_snapshot")
+            && include_daemons_desc.contains("include_daemons")
+            && !include_daemons_desc.contains("wait_ms: 0"),
+        "stale include_daemons description: {include_daemons_desc}"
+    );
+}
+
+#[test]
+fn named_sessions_evict_lru_idle_without_evicting_active_jobs() {
+    let dir = TempDir::new("named-session-lru");
+    let mut c = Client::start(dir.path());
+
+    // 1. Session #1 ("active") holds a running background job — must NOT be evicted.
+    let (started, err) = c.call(
+        "bash",
+        &json!({
+            "session": "active",
+            "command": "sleep 30",
+            "run_in_background": true
+        }),
+    );
+    assert!(!err, "{started}");
+    let active_job_id = parse_job_id(&started, "started background job ");
+
+    // 2. Session #2 ("oldest-idle") has stateful warm worker + exported env; will be LRU idle.
+    let (r, err) = c.call(
+        "bash",
+        &json!({"session": "oldest-idle", "command": "export MARKER=old"}),
+    );
+    assert!(!err && r.contains("--- exit 0"), "{r}");
+
+    // 3. Session #3 ("touched-idle") also has stateful env, but will be touched before overflow.
+    let (r, err) = c.call(
+        "bash",
+        &json!({"session": "touched-idle", "command": "export MARKER=kept"}),
+    );
+    assert!(!err && r.contains("--- exit 0"), "{r}");
+
+    // 4. Fill remaining 61 slots (total = 64) with fast cwd-scoped idle sessions.
+    for i in 0..61 {
+        let (r, err) = c.call(
+            "bash",
+            &json!({"session": format!("idle-{i}"), "cwd": ".", "command": "true"}),
+        );
+        assert!(!err && r.contains("--- exit 0"), "idle-{i}: {r}");
+    }
+
+    // Touch "touched-idle" via bash_snapshot so "oldest-idle" remains the LRU idle session.
+    let (snap, err) = c.call("bash_snapshot", &json!({"session": "touched-idle"}));
+    assert!(!err && snap.contains("no active"), "{snap}");
+
+    // 5. Creating the 65th named session succeeds by evicting "oldest-idle".
+    let (r, err) = c.call(
+        "bash",
+        &json!({"session": "overflow-65", "cwd": ".", "command": "true"}),
+    );
+    assert!(!err && r.contains("--- exit 0"), "{r}");
+
+    // "oldest-idle" was evicted -> bash_snapshot fails with unknown session.
+    let err_resp = c.request_raw(
+        "tools/call",
+        &json!({"name": "bash_snapshot", "arguments": {"session": "oldest-idle"}}),
+    );
+    assert_eq!(err_resp["error"]["code"], -32602, "{err_resp}");
+    assert!(
+        err_resp["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("unknown session"),
+        "{err_resp}"
+    );
+
+    // "active" was NOT evicted -> its background job is still running and visible.
+    let (active_snap, err) = c.call(
+        "bash_snapshot",
+        &json!({"session": "active", "ids": [active_job_id]}),
+    );
+    assert!(!err && active_snap.contains("running for"), "{active_snap}");
+
+    // "touched-idle" was NOT evicted -> its exported MARKER is still intact.
+    let (kept, err) = c.call(
+        "bash",
+        &json!({"session": "touched-idle", "cwd": ".", "command": "echo ${MARKER:-gone}"}),
+    );
+    assert!(!err && kept.starts_with("kept\n"), "{kept}");
+
+    // Recreating "oldest-idle" starts fresh (its previous MARKER=old is gone).
+    let (fresh, err) = c.call(
+        "bash",
+        &json!({"session": "oldest-idle", "cwd": ".", "command": "echo ${MARKER:-gone}"}),
+    );
+    assert!(!err && fresh.starts_with("gone\n"), "{fresh}");
+
+    // Clean up the active background job.
+    let (killed, err) = c.call(
+        "bash_kill",
+        &json!({"session": "active", "id": active_job_id}),
+    );
+    assert!(!err && killed.contains("(stopped)"), "{killed}");
+}

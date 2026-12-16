@@ -92,11 +92,25 @@ struct HookInput {
     #[serde(default)]
     conversation_id: String,
     #[serde(default)]
+    root_conversation_id: String,
+    #[serde(default)]
     workspace_paths: Vec<String>,
     #[serde(default)]
     cwd: String,
     #[serde(default)]
     termination_reason: String,
+    #[serde(default)]
+    fully_idle: Option<bool>,
+    #[serde(default)]
+    continuation_active: bool,
+}
+
+impl HookInput {
+    fn is_subagent(&self) -> bool {
+        !self.root_conversation_id.is_empty()
+            && !self.conversation_id.is_empty()
+            && self.root_conversation_id != self.conversation_id
+    }
 }
 
 fn hook_owner() -> Option<String> {
@@ -523,9 +537,19 @@ fn is_spool_file_fresh(path: &Path, now: SystemTime, max_age: Duration) -> bool 
     !now.duration_since(modified).is_ok_and(|age| age > max_age)
 }
 
+fn session_matches(record_session: Option<&str>, conv_id: &str, is_subagent: bool) -> bool {
+    match record_session {
+        Some(name) => name == conv_id,
+        // Subagents only observe jobs explicitly tagged with their own session so they
+        // never stall on or consume the parent conversation's untracked (`session: None`) jobs.
+        None => !is_subagent,
+    }
+}
+
 fn collect_live_state(
     dir: &Path,
     conv_id: &str,
+    is_subagent: bool,
     normalized_targets: &[String],
     delivered: &HashSet<String>,
     prune_cursors: bool,
@@ -581,7 +605,7 @@ fn collect_live_state(
             continue;
         }
         for job in snap.active {
-            if job.session.as_deref().is_some_and(|name| name != conv_id) {
+            if !session_matches(job.session.as_deref(), conv_id, is_subagent) {
                 continue;
             }
             let cwd = if job.cwd.is_empty() {
@@ -594,7 +618,7 @@ fn collect_live_state(
             }
         }
         for ev in snap.completed {
-            if ev.session.as_deref().is_some_and(|name| name != conv_id) {
+            if !session_matches(ev.session.as_deref(), conv_id, is_subagent) {
                 continue;
             }
             let cwd = if ev.cwd.is_empty() {
@@ -656,6 +680,7 @@ fn normalized_target_paths(input: &HookInput) -> Vec<String> {
 fn poll_and_deliver(
     dir: &Path,
     conv_id: &str,
+    is_subagent: bool,
     normalized_targets: &[String],
     prune_cursors: bool,
     norm_cache: &mut HashMap<String, String>,
@@ -665,6 +690,7 @@ fn poll_and_deliver(
     let (active, completed) = collect_live_state(
         dir,
         conv_id,
+        is_subagent,
         normalized_targets,
         &delivered,
         prune_cursors,
@@ -683,9 +709,14 @@ fn poll_and_deliver(
 fn handle_pre_invocation(dir: &Path, input: &HookInput) -> serde_json::Value {
     let targets = normalized_target_paths(input);
     let mut norm_cache = HashMap::new();
-    let (_active, Some(msg)) =
-        poll_and_deliver(dir, &input.conversation_id, &targets, true, &mut norm_cache)
-    else {
+    let (_active, Some(msg)) = poll_and_deliver(
+        dir,
+        &input.conversation_id,
+        input.is_subagent(),
+        &targets,
+        true,
+        &mut norm_cache,
+    ) else {
         return serde_json::json!({});
     };
     serde_json::json!({
@@ -764,6 +795,17 @@ fn handle_stop(dir: &Path, input: &HookInput, wait_secs: u64) -> serde_json::Val
     if !input.termination_reason.is_empty() && input.termination_reason != "NO_TOOL_CALL" {
         return serde_json::json!({});
     }
+    // When Antigravity still has native background tasks (e.g. `bash_wait` or subagents)
+    // running, yield immediately rather than blocking synchronously and racing with them.
+    if input.fully_idle == Some(false) {
+        return serde_json::json!({});
+    }
+    // `continuation_active` does not need to suppress waiting when `fully_idle` is `None` or
+    // `Some(true)`: `poll_and_deliver` only returns `continue` for genuinely new event IDs not
+    // yet in the cursor, so an idle continuation turn returns `{}` immediately and cannot
+    // infinite-loop on unchanged/empty state, while still catching remaining active jobs.
+    let _ = input.continuation_active;
+    let is_subagent = input.is_subagent();
     let targets = normalized_target_paths(input);
     let deadline = Instant::now() + Duration::from_secs(wait_secs);
     let mut norm_cache = HashMap::new();
@@ -775,6 +817,7 @@ fn handle_stop(dir: &Path, input: &HookInput, wait_secs: u64) -> serde_json::Val
         let (active, notice) = poll_and_deliver(
             dir,
             &input.conversation_id,
+            is_subagent,
             &targets,
             first,
             &mut norm_cache,
@@ -858,6 +901,7 @@ mod tests {
             workspace_paths: vec![display_path(&work)],
             cwd: display_path(&work),
             termination_reason: String::new(),
+            ..Default::default()
         };
 
         // Idle: returns empty object (preserves KV cache).
@@ -907,8 +951,17 @@ mod tests {
             is_daemon: false,
             started_unix_ms: unix_ms_now(),
         });
-        let collect =
-            |name| collect_live_state(&dir, name, &[], &HashSet::new(), false, &mut HashMap::new());
+        let collect = |name| {
+            collect_live_state(
+                &dir,
+                name,
+                false,
+                &[],
+                &HashSet::new(),
+                false,
+                &mut HashMap::new(),
+            )
+        };
         assert_eq!(collect("mine").0.len(), 1);
         assert!(collect("other").0.is_empty());
         spool.record_completed(CompletedJobInput {
@@ -1120,12 +1173,264 @@ mod tests {
             assert!(stale_spool.exists());
 
             let mut cache = HashMap::new();
-            let _ = collect_live_state(&dir, "", &[], &HashSet::new(), false, &mut cache);
+            let _ = collect_live_state(&dir, "", false, &[], &HashSet::new(), false, &mut cache);
             assert!(
                 !stale_spool.exists(),
                 "stale spool with mismatched process start time should be removed"
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn hook_input_deserializes_antigravity_lifecycle_fields() {
+        let parsed: HookInput = serde_json::from_str(
+            r#"{
+                "conversationId": "sub-1",
+                "rootConversationId": "root-1",
+                "workspacePaths": ["C:/work"],
+                "cwd": "C:/work",
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": false,
+                "continuationActive": true
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.conversation_id, "sub-1");
+        assert_eq!(parsed.root_conversation_id, "root-1");
+        assert_eq!(parsed.fully_idle, Some(false));
+        assert!(parsed.continuation_active);
+        assert!(parsed.is_subagent());
+
+        let legacy: HookInput = serde_json::from_str(r#"{"conversationId": "root-1"}"#).unwrap();
+        assert_eq!(legacy.fully_idle, None);
+        assert!(!legacy.continuation_active);
+        assert!(legacy.root_conversation_id.is_empty());
+        assert!(!legacy.is_subagent());
+    }
+
+    #[test]
+    fn stop_hook_yields_when_not_fully_idle_and_waits_when_fully_idle() {
+        let dir = temp_events_dir("fully-idle");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let spool = std::sync::Arc::new(Spool::new(&dir, &work));
+
+        spool.record_started(ActiveJobRecord {
+            session: None,
+            id: 10,
+            command: "cargo build".into(),
+            cwd: display_path(&work),
+            is_daemon: false,
+            started_unix_ms: unix_ms_now(),
+        });
+
+        let base = HookInput {
+            conversation_id: "conv-idle".into(),
+            workspace_paths: vec![display_path(&work)],
+            termination_reason: "NO_TOOL_CALL".into(),
+            ..Default::default()
+        };
+
+        // `fullyIdle: false` returns `{}` immediately without waiting for active jobs.
+        let not_idle = HookInput {
+            fully_idle: Some(false),
+            ..base.clone()
+        };
+        let started = Instant::now();
+        assert_eq!(handle_stop(&dir, &not_idle, 10), serde_json::json!({}));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "fullyIdle=false should return immediately, took {:?}",
+            started.elapsed()
+        );
+
+        // `fullyIdle: true` waits and returns `continue` when the active job finishes.
+        let spool_bg = std::sync::Arc::clone(&spool);
+        let work_str = display_path(&work);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            spool_bg.record_completed(CompletedJobInput {
+                id: 10,
+                command: "cargo build".into(),
+                cwd: work_str,
+                is_daemon: false,
+                exit_code: Some(0),
+                duration_ms: 150,
+                output_tail: "finished ok".into(),
+            });
+        });
+        let fully_idle = HookInput {
+            fully_idle: Some(true),
+            ..base.clone()
+        };
+        let res = handle_stop(&dir, &fully_idle, 5);
+        handle.join().unwrap();
+        assert_eq!(res["decision"], "continue", "{res}");
+        assert!(
+            res["reason"].as_str().unwrap().contains("finished ok"),
+            "{res}"
+        );
+
+        // Subsequent continuation turn with no active or newly completed jobs returns `{}`.
+        let continuation_idle = HookInput {
+            fully_idle: Some(true),
+            continuation_active: true,
+            ..base
+        };
+        assert_eq!(
+            handle_stop(&dir, &continuation_idle, 5),
+            serde_json::json!({})
+        );
+
+        spool.cleanup();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subagent_ignores_untracked_jobs_while_top_level_sees_them() {
+        let dir = temp_events_dir("subagent");
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let spool = Spool::new(&dir, &work);
+
+        // Parent's untracked (`session: None`) active and completed jobs.
+        spool.record_started(ActiveJobRecord {
+            session: None,
+            id: 1,
+            command: "parent-active".into(),
+            cwd: display_path(&work),
+            is_daemon: false,
+            started_unix_ms: unix_ms_now(),
+        });
+        spool.record_started(ActiveJobRecord {
+            session: None,
+            id: 2,
+            command: "parent-done".into(),
+            cwd: display_path(&work),
+            is_daemon: false,
+            started_unix_ms: unix_ms_now(),
+        });
+        spool.record_completed(CompletedJobInput {
+            id: 2,
+            command: "parent-done".into(),
+            cwd: display_path(&work),
+            is_daemon: false,
+            exit_code: Some(0),
+            duration_ms: 50,
+            output_tail: "from-parent".into(),
+        });
+
+        // Subagent's own session-scoped active and completed jobs.
+        spool.record_started(ActiveJobRecord {
+            session: Some("sub-1".into()),
+            id: 3,
+            command: "sub-active".into(),
+            cwd: display_path(&work),
+            is_daemon: false,
+            started_unix_ms: unix_ms_now(),
+        });
+        spool.record_started(ActiveJobRecord {
+            session: Some("sub-1".into()),
+            id: 4,
+            command: "sub-done".into(),
+            cwd: display_path(&work),
+            is_daemon: false,
+            started_unix_ms: unix_ms_now(),
+        });
+        spool.record_completed(CompletedJobInput {
+            id: 4,
+            command: "sub-done".into(),
+            cwd: display_path(&work),
+            is_daemon: false,
+            exit_code: Some(0),
+            duration_ms: 40,
+            output_tail: "from-sub".into(),
+        });
+
+        let targets = vec![normalize_path(&work)];
+        let sub_input = HookInput {
+            conversation_id: "sub-1".into(),
+            root_conversation_id: "root-1".into(),
+            workspace_paths: vec![display_path(&work)],
+            termination_reason: "NO_TOOL_CALL".into(),
+            fully_idle: Some(true),
+            ..Default::default()
+        };
+        let root_input = HookInput {
+            conversation_id: "root-1".into(),
+            root_conversation_id: "root-1".into(),
+            workspace_paths: vec![display_path(&work)],
+            termination_reason: "NO_TOOL_CALL".into(),
+            fully_idle: Some(true),
+            ..Default::default()
+        };
+        assert!(sub_input.is_subagent());
+        assert!(!root_input.is_subagent());
+
+        // Subagent sees only `session: Some("sub-1")` active/completed jobs.
+        let (sub_active, sub_completed) = collect_live_state(
+            &dir,
+            &sub_input.conversation_id,
+            sub_input.is_subagent(),
+            &targets,
+            &HashSet::new(),
+            false,
+            &mut HashMap::new(),
+        );
+        assert_eq!(sub_active.iter().map(|j| j.id).collect::<Vec<_>>(), vec![3]);
+        assert_eq!(
+            sub_completed.iter().map(|j| j.id).collect::<Vec<_>>(),
+            vec![4]
+        );
+
+        // Top-level conversation (`rootConversationId == conversationId`) still sees `session: None` jobs.
+        let (root_active, root_completed) = collect_live_state(
+            &dir,
+            &root_input.conversation_id,
+            root_input.is_subagent(),
+            &targets,
+            &HashSet::new(),
+            false,
+            &mut HashMap::new(),
+        );
+        assert_eq!(
+            root_active.iter().map(|j| j.id).collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert_eq!(
+            root_completed.iter().map(|j| j.id).collect::<Vec<_>>(),
+            vec![2]
+        );
+
+        // Subagent pre-invocation receives only its own completed job, not parent's.
+        let sub_pre = handle_pre_invocation(&dir, &sub_input);
+        let sub_msg = sub_pre["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(sub_msg.contains("from-sub"), "{sub_msg}");
+        assert!(!sub_msg.contains("from-parent"), "{sub_msg}");
+
+        // Once subagent's own active job is killed, subagent stop returns `{}` immediately
+        // instead of stalling on parent's `session: None` active job.
+        spool.record_killed(3);
+        let started = Instant::now();
+        assert_eq!(handle_stop(&dir, &sub_input, 10), serde_json::json!({}));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "subagent stop should not wait on parent's session=None job, took {:?}",
+            started.elapsed()
+        );
+
+        // Top-level pre-invocation still receives parent's `session: None` completed job.
+        let root_pre = handle_pre_invocation(&dir, &root_input);
+        let root_msg = root_pre["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(root_msg.contains("from-parent"), "{root_msg}");
+        assert!(!root_msg.contains("from-sub"), "{root_msg}");
+
+        spool.cleanup();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -225,6 +225,15 @@ def normalize_text(text: str, workdir: Path) -> str:
                     text,
                     flags=re.I if os.name == "nt" else 0,
                 )
+    # Normalize prompt `\d` current-date expansion (`prompt.yaml::Date format with year`,
+    # which writes lowercase `\d{%Y}` and thus expands `\d` to `%a %b %d` plus literal `{%Y}`).
+    text = re.sub(
+        r"(Date format with year: ')(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) "
+        r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) "
+        r"(?:0[1-9]|[12]\d|3[01])(\{%Y\}')",
+        r"\1<DATE>\2",
+        text,
+    )
     return text
 
 

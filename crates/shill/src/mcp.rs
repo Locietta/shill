@@ -1,6 +1,6 @@
 //! `bash.exe --mcp`: shill as an MCP server (stdio), for harnesses on Windows.
 //!
-//! Four tools:
+//! Five tools:
 //! - `bash`: runs a command, carrying over working directory, exported env, functions,
 //!   aliases and options. Long-running commands auto-background after `wait_ms` (without
 //!   killing them!) unless an explicit hard `timeout_ms` is hit.
@@ -61,6 +61,7 @@ const MAX_ISOLATED_WORKERS: usize = 8;
 const DEFAULT_MAX_ISOLATED: usize = 16;
 const READ_RESERVE: usize = 2;
 const BACKGROUND_DISPATCH: usize = 4;
+const MAX_NAMED_SESSIONS: usize = 64;
 const LEASE_KEY: &str = "codex/connectionLease";
 
 fn capacity(setting: &str) -> std::io::Result<Option<usize>> {
@@ -110,14 +111,15 @@ on all tools to isolate shell state and jobs.";
 /// The `bash` tool's description; `{tools}` is what [`tools_here`] says.
 const BASH_DESCRIPTION: &str = "\
 Run a command in Bash on this Windows machine (shill, native Bash with apply_patch, {tools}). \
-Use it instead of PowerShell or cmd for shell work. Returns stdout, stderr and the exit code. \
-The working directory, exported variables, functions, aliases and options carry over to the \
-next call (or pass `cwd` to run in another folder without mutating the session cwd; read-only \
-and `cwd`-scoped calls can run in parallel). If still running after `wait_ms` (default 120000, \
-max 600000), the command is automatically moved to the background and its job id is returned \
-instead of being killed. Pass `timeout_ms` to enforce a hard kill deadline. Set \
-`run_in_background` to return a job id immediately (`is_daemon: true` for servers/watchers \
-that should not block `bash_wait`).";
+Use it instead of PowerShell or cmd; `C:/x` and `/c/x` paths both work, and `msvc-env` loads \
+Visual Studio C/C++ tools. Returns stdout, stderr and the exit code. Working directory, \
+exported variables, functions, aliases and options carry over (pass `cwd` to run elsewhere \
+without changing session cwd; read-only and `cwd`-scoped calls run in parallel; pass `session` \
+to isolate shell state and jobs on shared connections). Commands still running after `wait_ms` \
+(default 120000, max 600000) move to the background instead of being killed; pass `timeout_ms` \
+for a hard kill deadline. Set `run_in_background` to return a job id immediately \
+(`is_daemon: true` for servers/watchers), and use `bash_snapshot` to check or list jobs \
+immediately or `bash_wait` to wait for completion.";
 
 /// Programs agents reach for that may or may not be installed.
 const OPTIONAL_TOOLS: &[&str] = &[
@@ -355,8 +357,8 @@ pub struct WaitArgs {
     #[serde(default = "default_wait_ms")]
     #[schemars(default = "default_wait_ms", with = "i64")]
     pub wait_ms: u64,
-    /// When `ids` is omitted, also include active daemon jobs (combine with `wait_ms: 0` to
-    /// list all active background jobs including daemons).
+    /// When `ids` is omitted, also include active daemon jobs. Use `bash_snapshot` with
+    /// `include_daemons: true` to list all active jobs immediately.
     #[serde(default)]
     pub include_daemons: bool,
     /// Anything else the model sent, refused by name.
@@ -489,6 +491,7 @@ struct Session {
     worker: tokio::sync::Mutex<Option<WarmWorker>>,
     jobs: std::sync::Mutex<HashMap<u32, Job>>,
     job_notify: Arc<tokio::sync::Notify>,
+    last_used: AtomicU64,
 }
 
 impl Session {
@@ -502,7 +505,21 @@ impl Session {
             worker: Default::default(),
             jobs: Default::default(),
             job_notify: Arc::default(),
+            last_used: AtomicU64::new(0),
         }
+    }
+
+    fn is_idle_for_eviction(session: &Arc<Self>) -> bool {
+        if Arc::strong_count(session) > 1 {
+            return false;
+        }
+        if session.worker.try_lock().is_err() {
+            return false;
+        }
+        let jobs = lock_unpoisoned(&session.jobs);
+        !jobs
+            .values()
+            .any(|j| j.finished.is_none() || !j.reported_finished)
     }
 
     fn output_dir<'a>(&'a self, server: &'a Server) -> &'a Path {
@@ -585,6 +602,7 @@ pub struct Server {
     next: Arc<AtomicU32>,
     next_job: Arc<AtomicU32>,
     next_rev: Arc<AtomicU64>,
+    next_session_use: Arc<AtomicU64>,
     tool_router: ToolRouter<Self>,
     instructions: String,
 }
@@ -790,6 +808,7 @@ impl Server {
             next: Arc::new(AtomicU32::new(1)),
             next_job: Arc::new(AtomicU32::new(1)),
             next_rev: Arc::new(AtomicU64::new(2)),
+            next_session_use: Arc::new(AtomicU64::new(1)),
             tool_router,
             instructions: INSTRUCTIONS.replace("{tools}", &tools),
         })
@@ -812,6 +831,68 @@ impl Server {
         })
     }
 
+    fn touch_session(&self, session: &Session) {
+        let tick = self.next_session_use.fetch_add(1, Ordering::Relaxed);
+        session.last_used.store(tick, Ordering::Relaxed);
+    }
+
+    fn named_session(&self, name: &str, create: bool) -> Result<Arc<Session>, ErrorData> {
+        if name.trim().is_empty() || name.len() > 128 {
+            return Err(ErrorData::invalid_params(
+                "session must be nonblank and at most 128 bytes",
+                None,
+            ));
+        }
+        let (session, evicted) = {
+            let mut sessions = lock_unpoisoned(&self.sessions);
+            if let Some(session) = sessions.get(name) {
+                self.touch_session(session);
+                return Ok(Arc::clone(session));
+            }
+            if !create {
+                return Err(ErrorData::invalid_params(
+                    "unknown session; start it with bash",
+                    None,
+                ));
+            }
+            let evicted = if sessions.len() >= MAX_NAMED_SESSIONS {
+                let victim = sessions
+                    .iter()
+                    .filter(|(_, s)| Session::is_idle_for_eviction(s))
+                    .min_by_key(|(_, s)| s.last_used.load(Ordering::Relaxed))
+                    .map(|(k, _)| k.clone());
+                match victim {
+                    Some(key) => sessions.remove(&key),
+                    None => {
+                        return Err(ErrorData::invalid_params(
+                            "maximum of 64 named sessions per server",
+                            None,
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+            let initial = self.initial.read().unwrap_or_else(|e| e.into_inner());
+            let session = Arc::new(Session::new(Arc::clone(&initial), Some(name.to_owned())));
+            self.touch_session(&session);
+            sessions.insert(name.to_owned(), Arc::clone(&session));
+            (session, evicted)
+        };
+        if let Some(evicted) = evicted {
+            if let Ok(mut guard) = evicted.worker.try_lock()
+                && let Some(worker) = guard.take()
+            {
+                worker.tree.kill();
+            }
+            for (_, job) in lock_unpoisoned(&evicted.jobs).drain() {
+                let _ = std::fs::remove_file(&job.out);
+                let _ = std::fs::remove_file(&job.err);
+            }
+        }
+        Ok(session)
+    }
+
     fn session(
         &self,
         ctx: &RequestContext<RoleServer>,
@@ -829,32 +910,7 @@ impl Server {
         let Some(name) = name else {
             return Ok(Arc::clone(&self.default_session));
         };
-        if name.trim().is_empty() || name.len() > 128 {
-            return Err(ErrorData::invalid_params(
-                "session must be nonblank and at most 128 bytes",
-                None,
-            ));
-        }
-        let mut sessions = lock_unpoisoned(&self.sessions);
-        if let Some(session) = sessions.get(name) {
-            return Ok(Arc::clone(session));
-        }
-        if !create {
-            return Err(ErrorData::invalid_params(
-                "unknown session; start it with bash",
-                None,
-            ));
-        }
-        if sessions.len() >= 64 {
-            return Err(ErrorData::invalid_params(
-                "maximum of 64 named sessions per server",
-                None,
-            ));
-        }
-        let initial = self.initial.read().unwrap_or_else(|e| e.into_inner());
-        let session = Arc::new(Session::new(Arc::clone(&initial), Some(name.to_owned())));
-        sessions.insert(name.to_owned(), Arc::clone(&session));
-        Ok(session)
+        self.named_session(name, create)
     }
 
     async fn shutdown(&self) {
@@ -1082,7 +1138,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Wait for one, several, or all active background jobs to finish (`mode`: 'any' or 'all') without polling, returning their output and exit codes.",
+        description = "Wait for one, several, or all active background jobs to finish (`mode`: 'any' or 'all') without polling, returning their output and exit codes. Use `bash_snapshot` for immediate status checks without waiting.",
         annotations(
             title = "Wait for Bash jobs (shill)",
             read_only_hint = true,
@@ -3607,5 +3663,87 @@ mod tests {
     #[test]
     fn quoting() {
         assert_eq!(single_quote("C:/it's"), r"'C:/it'\''s'");
+    }
+
+    #[test]
+    fn named_session_lru_evicts_idle_and_rejects_when_all_busy() {
+        let server = Server::new().unwrap();
+        let make_job = |finished: Option<FinishedInfo>, reported_finished: bool| Job {
+            tree: None,
+            io_lock: Arc::new(tokio::sync::Mutex::new(())),
+            done: Arc::default(),
+            command: "sleep 1".into(),
+            is_daemon: false,
+            started: Instant::now(),
+            out: server.dir.join("dummy.out"),
+            err: server.dir.join("dummy.err"),
+            out_pos: 0,
+            err_pos: 0,
+            finished,
+            finished_at: finished.map(|_| Instant::now()),
+            reported_finished,
+            killed: false,
+        };
+
+        // Fill all 64 named sessions with active or unreported jobs so none are evictable.
+        for i in 0..MAX_NAMED_SESSIONS {
+            let s = server.named_session(&format!("busy-{i}"), true).unwrap();
+            let job = if i % 2 == 0 {
+                make_job(None, false)
+            } else {
+                make_job(
+                    Some(FinishedInfo {
+                        exit_code: Some(0),
+                        timed_out: false,
+                        duration_ms: 1,
+                        daemon_id: None,
+                    }),
+                    false,
+                )
+            };
+            lock_unpoisoned(&s.jobs).insert(i as u32 + 1, job);
+        }
+
+        // All 64 are busy -> creating a 65th fails with the cap error.
+        let err = server
+            .named_session("overflow", true)
+            .err()
+            .expect("expected session cap error");
+        assert!(
+            err.message.contains("maximum of 64 named sessions"),
+            "{err:?}"
+        );
+
+        // Mark two sessions idle (reported finished), then touch the older one so the newer
+        // untouched idle session becomes the LRU eviction target.
+        for idx in [1usize, 3usize] {
+            let s = server.named_session(&format!("busy-{idx}"), false).unwrap();
+            for job in lock_unpoisoned(&s.jobs).values_mut() {
+                job.reported_finished = true;
+            }
+        }
+        // Touch busy-1 so its last_used > busy-3's last_used.
+        let _ = server.named_session("busy-1", false).unwrap();
+
+        // Now creating a new session evicts busy-3, preserving busy-1 and all busy sessions.
+        let _ = server.named_session("overflow", true).unwrap();
+        assert!(server.named_session("busy-3", false).is_err());
+        assert!(server.named_session("busy-1", false).is_ok());
+        assert!(server.named_session("busy-0", false).is_ok());
+
+        // Holding a session's worker mutex (or an in-flight handle) protects it even when it
+        // has an older `last_used` than another idle session.
+        let held = server.named_session("busy-1", false).unwrap();
+        let _worker_guard = held.worker.try_lock().unwrap();
+        // Touch `overflow` so `busy-1` is strictly older, then verify `overflow` is evicted.
+        let _ = server.named_session("overflow", false).unwrap();
+        let _ = server.named_session("overflow-2", true).unwrap();
+        assert!(server.named_session("overflow", false).is_err());
+        assert!(server.named_session("busy-1", false).is_ok());
+        drop(_worker_guard);
+        drop(held);
+
+        server.spool.cleanup();
+        let _ = std::fs::remove_dir_all(&server.dir);
     }
 }

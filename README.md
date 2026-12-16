@@ -75,31 +75,57 @@ Run `shill --doctor` anytime to verify bundled `tools/`, console code pages, det
 | **Claude Code** | `-ClaudeCode` → `~\.claude\settings.json` | `env.CLAUDE_CODE_GIT_BASH_PATH = "...\bash.exe"`, `env.CLAUDE_CODE_USE_POWERSHELL_TOOL = "0"` |
 | **opencode** | Environment variable | `SHELL = "...\bash.exe"` |
 | **Antigravity** | `-Antigravity` → `~\.gemini\config\mcp_config.json` & `hooks.json` | MCP `bash.exe --mcp` + `shill.exe --hook pre-invocation` & `shill.exe --hook stop [--wait-secs 240]` |
-| **Codex CLI** | `-Mcp codex` → `~\.codex\config.toml` | `[mcp_servers.shill]` (`startup_timeout_sec = 30`, `tool_timeout_sec = 660`) |
+| **Codex CLI** | `-Mcp codex` → `~\.codex\config.toml` | `[mcp_servers.shill]` (`supports_parallel_tool_calls = true`, `startup_timeout_sec = 30`, `tool_timeout_sec = 660`) |
 | **Gemini CLI** | `-Mcp gemini` → `~\.gemini\settings.json` | `mcpServers.shill` (`timeout = 660000`) |
 | **Claude Desktop** | `-Mcp claude` → `%APPDATA%\Claude\claude_desktop_config.json` | `mcpServers.shill` |
 | **Any MCP client** | Stdio transport | `command: "...\bash.exe"`, `args: ["--mcp"]` (allow tool calls up to 11 min) |
 
 > **PowerShell 5.1 caveat:** Harnesses launching commands from Windows PowerShell 5.1 should use `--mcp` or a script file (`bash.exe script.sh`), not `& bash.exe -c '...'` with inner double quotes — PowerShell 5.1 strips inner double quotes (`& bash.exe -c 'printf "[%s]\n" "a b"'` prints `[a]n`).
 
+### Antigravity and T3 Code
+
+`-Antigravity` sets `timeoutSeconds` to 660 for new registrations and upgrades the old 600-second limit. This gives a 600-second wait a minute to return its result. Other explicit limits are preserved. The installer enables [eager loading](https://antigravity.google/docs/mcp/?tab=cli) for all tools unless you set an individual tool's `eager` option. It keeps environment variables, tool filters and other server options. It also merges the old `shill-async-jobs` hooks into `shill-background-jobs`, leaving unrelated commands in place.
+
+On Windows, T3 Code copies the user MCP config into each agy profile and refreshes unmodified copies during profile setup. An enabled profile server takes precedence over a T3 server with the same name. Restart the provider after installing. If you edited the profile copy separately, check its settings. T3's profile copy list omits `hooks.json`, so use `bash_wait` to collect results even when standalone agy has hooks installed.
+
+By default agy runs `bash_wait` as a native background task and delivers its result when the wait completes. Use `bash_snapshot` for inline status checks. Even `bash_wait` with `wait_ms: 0` goes through agy's background task queue. Shill's `run_in_background` still controls how the command starts.
+
+The installer preserves an explicit background setting. Pass `-AntigravityWaitBackground off` with `-Antigravity` to force foreground waits, or `always` to re-enable native background waits.
+
+To check overlap, start `sleep 30 && echo done` with `run_in_background: true`, call `bash_wait` for that job, then request an independent `bash` call with `echo ready` while the wait is pending. Compare the tool timestamps with each setting in a fresh agy runtime. Check that `ready` arrives before the wait finishes and that the wait delivers `done` exactly once. Keep the same `session` on all calls from one agent. An ACP runtime can share a shill process across sessions, and a process-wide thread ID cannot distinguish those callers.
+
 ### MCP Tools (`bash.exe --mcp`)
 
-All four tools reject unknown arguments loudly; job IDs (`FlexibleJobId`) accept `3`, `"3"`, or `"%3"`.
+All tools reject unknown arguments loudly; job IDs (`FlexibleJobId`) accept `3`, `"3"`, or `"%3"`.
 
 | Tool | Parameters (defaults, aliases & bounds) | Behavior |
 |---|---|---|
 | `bash` | `command` *(req)*, `cwd?`, `wait_ms?` *(def `120000` if `timeout_ms` unset; max `600000`)*, `timeout_ms?` *(alias `timeout`; max `600000`)*, `run_in_background?` *(def `false`)*, `is_daemon?` *(def `false`)* | Persists `cwd`, exports, functions, aliases, and options (not `set -e` or unexported vars), even across `trap ... EXIT`. Auto-backgrounds past `wait_ms`; `timeout_ms` hard-kills the tree. `cwd` runs without mutating session `cwd`. |
-| `bash_wait` | `ids?` *(omit = all active non-daemon jobs)*, `mode?` *(`"any"` [def] \| `"all"`)*, `wait_ms?` *(def `120000`, max `600000`; `0` = instant snapshot)*, `include_daemons?` *(def `false`)* | Event-driven wait (zero polling) returning incremental output, exit codes, and hook-spool acknowledgement. Pass `wait_ms: 0, include_daemons: true` to list all active jobs. |
+| `bash_wait` | `ids?` *(omit = all active non-daemon jobs)*, `mode?` *(`"any"` [def] \| `"all"`)*, `wait_ms?` *(def `120000`, max `600000`; `0` = instant snapshot)*, `include_daemons?` *(def `false`)* | Event-driven wait (zero polling) returning incremental output, exit codes, and hook-spool acknowledgement. Use `bash_snapshot` for immediate checks. |
+| `bash_snapshot` | `ids?`, `include_daemons?` *(def `false`)* | Same as `bash_wait` with `wait_ms: 0`. Lists running jobs and collects unread output for completed jobs, advancing the shared cursor. |
 | `bash_output` | `id` *(req; aliases `job_id`, `bash_id`, `shell_id`)*, `wait_ms?` *(def `0`, max `300000`)* | Reads unread stdout/stderr since the last cursor and reports running/ended status; optionally waits for new output or job exit. |
 | `bash_kill` | `id` *(req; aliases `job_id`, `bash_id`, `shell_id`)* | Terminates the Windows Job Object tree, drains final output, marks the job acked in the hook spool, and deletes temp output files. |
 
+### Sharing an MCP connection
+
+Each server process owns its workers and job IDs. Codex can share one stdio process across callers. When it negotiates `codex/connection-lease`, shill gives each lease its own shell, job list, and output cursors. The host's lease takes precedence over `session` on all tools. Releasing a lease cancels queued and running commands, stops that lease's background jobs, and cleans up its logs. Stale lease IDs are rejected.
+
+The Windows installer's `-Mcp codex` option enables parallel dispatch. For an existing installation, add `supports_parallel_tool_calls = true` under `[mcp_servers.shill]` in the Codex config and restart the provider. This allows independent calls to overlap. Await any command whose result or shell changes the next call depends on.
+
+Clients without leases share the default shell. To separate callers, pass a distinct, stable `session` string on **all tools**. For example, start a build with `bash({"session":"builder","command":"cargo build","run_in_background":true})` and collect it with `bash_wait({"session":"builder","mode":"all"})`.
+
+- Each named shell starts from the server's original environment and settled root. It has independent shell state, job visibility, output cursors, and waits. A session name is a routing key, not an access credential. The filesystem is shared.
+- A server retains up to 64 named sessions until exit. Names are case-sensitive, nonblank, and at most 128 UTF-8 bytes. Omitting `session` selects the original default shell.
+- For lifecycle hooks, use the hook's `conversationId` as the logical session name. Separate server processes can set `SHILL_SESSION_ID` in both the server and hook environments. T3 Code's `T3CODE_THREAD_ID` is used automatically when available. Untagged servers retain workspace-based matching.
+
 ### How the MCP Server Runs Commands
 
-- **Warm worker pool & parallel reads:** runs 1 persistent stateful worker plus a pool of up to 8 isolated warm workers, cloning a pristine shell in memory per call. Read-only commands (`rg`, `git status`/`diff`/`log`, `ls`, `cat`, `find`, …) and `cwd`-scoped calls run in parallel without blocking stateful commands.
+- **Worker scheduling.** Stateful commands serialize within each shell. By default, up to 16 isolated calls run concurrently across shells, with two extra slots reserved for recognized reads and four separate slots for background launches. The server caches up to eight idle isolated workers. Passing `cwd` isolates a call from shell state changes. Queue time is excluded from execution deadlines.
+- **Background capacity.** Set `SHILL_MAX_BACKGROUND_JOBS` to limit concurrent non-daemon jobs across the server. At capacity, explicit background launches return an error before execution. A command reaching `wait_ms` stays in the foreground until a slot opens, it finishes, or it is cancelled or times out.
 - **Auto-backgrounding & progress heartbeats:** commands running past `wait_ms` promote to background jobs instead of dying; `timeout_ms` enforces a hard Job Object kill. `bash`, `bash_wait`, and `bash_output` emit MCP `notifications/progress` every 5 s.
-- **Strict Job Objects & daemon adoption:** every worker lives inside a kill-on-close Job Object. Leftover child processes (build/credential daemons) are reported by name and adopted as `is_daemon: true` jobs so they never stall `bash_wait` or `--hook stop`, while still ending on `bash_kill` or session exit.
+- **Strict Job Objects & daemon adoption:** every worker lives inside a kill-on-close Job Object. Foreground commands and ordinary background commands give remaining helpers a separate daemon job ID. Default waits and stop hooks skip active daemons. For background commands with an explicit hard timeout or `is_daemon: true`, the original job tracks the entire process tree.
 - **Roots & tool discovery:** starts in the client's MCP `roots` or `SHILL_MCP_ROOT` (falling back to `$HOME` if launched from an app install dir) and advertises detected `PATH` toolchains on startup.
-- **Encoding & output shaping:** decodes non-UTF-8 lines with the system ANSI code page; sets UTF-8 `JAVA_TOOL_OPTIONS` while stripping JVM `Picked up` stderr noise (keeping any user-set value); and shapes >30k-char streams to 8k head + 22k tail with full output saved on disk (with line counts).
+- **Encoding & output shaping:** decodes non-UTF-8 lines with the system ANSI code page; sets UTF-8 `JAVA_TOOL_OPTIONS` while stripping JVM `Picked up` stderr noise (keeping any user-set value); and shapes >30k-char streams to 8k head + 22k tail with full output saved on disk. Streams over 120,000 unread bytes use bounded head and tail samples and omit exact line counts.
 
 ## What's Inside
 
@@ -137,11 +163,19 @@ Empty values are ignored; boolean flags treat any non-empty value other than `"0
 | `SHILL_NO_TOOLS=1` | Off (flag) | Stops `shill` from prepending `<exe_dir>\tools` to `PATH` and setting `SHILL_TOOLS_DIR` (`<exe_dir>` stays on `PATH`). |
 | `SHILL_TOOLS_DIR` | `<exe_dir>\tools` | Auto-exported when `tools\` exists (unless `SHILL_NO_TOOLS=1`); read by `--doctor`, `ripgreprc` setup, and bundled tool path mapping. |
 | `SHILL_MCP_ROOT=<dir>` | Unset (path) | Overrides `--mcp`'s starting working directory (skips MCP `roots` and `$HOME` fallback). |
+| `SHILL_MAX_ISOLATED_WORKERS=<n>` | 16 | Positive per-server concurrency limit for isolated foreground calls. The read reserve, idle cache and background slots are separate. |
+| `SHILL_MCP_METRICS=<file>` | Off | Append one JSON line per admitted call when it releases capacity. Use a writable file path. |
+| `SHILL_MAX_BACKGROUND_JOBS=<n>` | Unlimited | Positive per-server limit for non-daemon background jobs, including automatic promotions. |
+| `SHILL_SESSION_ID=<id>` | T3 Code thread ID when present | Matches server events to the hook environment or conversation ID. |
 | `SHILL_EVENTS_DIR=<dir>` | `%TEMP%/shill-mcp/events` | Overrides the atomic background-job event spool shared by `--mcp` and `--hook`. |
 | `SHILL_CONSOLE_CP=<cp>` | `65001` (UTF-8) | Code page of `shill`'s invisible console (e.g. `936` for legacy GBK `.bat` files). Never alters an interactive terminal. |
 | `SHILL_CONSOLE_FALLBACK=1` | Off (flag) | Forces the helper-process windowless console path instead of Win11 24H2 `AllocConsoleWithOptions`. |
 | `SHILL_TRACE=<file>` | Unset (path) | Appends `{ "pid", "cwd", "argv" }` JSON lines for every `shill` invocation. |
 | `LC_ALL`, `LC_MESSAGES`, `LANG` | Standard locale | Any non-empty locale other than `C`, `POSIX`, `C.*`, or `en*` preserves that language for `shill`'s own Win32 errors. |
+
+### MCP scheduling metrics
+
+Each record contains `unix_ms`, `pid`, `lane`, `capacity`, `occupied_at_admission`, `queue_us` and `busy_us`. Group records by process and lane. Check for sustained queue delays when occupancy reaches capacity before raising the limit. Occupancy is a snapshot of reserved slots. Stateful capacity is per shell. The `background_dispatch` lane measures launch time only. Time spent waiting inside the host before shill receives a request is excluded. Records omit command text, paths, output and lease IDs.
 
 ## Known Limits
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.2 (2026-12-16)
+
+- Isolate shell state and jobs by Codex connection lease or explicit MCP session. Scope hook delivery to the originating thread when available.
+- Improve concurrent command scheduling and add optional queue and worker metrics. The default isolated command limit remains 16.
+- Enable parallel Codex dispatch and native Antigravity background waits in the Windows installer. Preserve explicit agy settings, migrate legacy hooks and allow 660 seconds for long tool calls.
+- Add `bash_snapshot` for inline job checks when the host backgrounds `bash_wait`. Existing zero-time waits remain supported.
+
 ## 0.8.1 (2026-12-15)
 
 ### Windows compatibility & Bash 5.3 correctness

@@ -91,6 +91,12 @@ impl Client {
     }
 
     fn request(&mut self, method: &str, params: &Value) -> Value {
+        let msg = self.request_raw(method, params);
+        assert!(msg.get("error").is_none(), "{msg}");
+        msg["result"].clone()
+    }
+
+    fn request_raw(&mut self, method: &str, params: &Value) -> Value {
         self.next += 1;
         let id = self.next;
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
@@ -116,8 +122,7 @@ impl Client {
                 continue;
             }
             if msg["id"] == id {
-                assert!(msg.get("error").is_none(), "{msg}");
-                return msg["result"].clone();
+                return msg;
             }
         }
     }
@@ -160,7 +165,7 @@ fn parse_job_id(text: &str, marker: &str) -> u64 {
 }
 
 #[test]
-fn lists_four_tools_with_plain_schemas() {
+fn lists_mcp_tools_with_plain_schemas() {
     let dir = TempDir::new("list");
     let mut c = Client::start(dir.path());
     let tools = c.request("tools/list", &json!({}));
@@ -170,7 +175,16 @@ fn lists_four_tools_with_plain_schemas() {
         .map(|t| t["name"].as_str().unwrap().to_owned())
         .collect();
     names.sort();
-    assert_eq!(names, ["bash", "bash_kill", "bash_output", "bash_wait"]);
+    assert_eq!(
+        names,
+        [
+            "bash",
+            "bash_kill",
+            "bash_output",
+            "bash_snapshot",
+            "bash_wait"
+        ]
+    );
     // Integer formats clients' schema checkers know (Gemini's rejects "uint32").
     assert!(!tools.to_string().contains("uint"), "{tools}");
     // WaitMode is a typed enum in the JSON Schema so agents see exact allowed values.
@@ -522,6 +536,46 @@ fn auto_backgrounds_on_wait_ms_without_killing() {
 }
 
 #[test]
+fn snapshot_is_immediate_and_shares_wait_state() {
+    let dir = TempDir::new("snapshot");
+    let mut c = Client::start(dir.path());
+    let (msg, err) = c.call("bash_snapshot", &json!({"wait_ms": 42}));
+    assert!(err && msg.contains("wait_ms"), "{msg}");
+    let (r, _) = c.call(
+        "bash",
+        &json!({"command":"sleep 30","is_daemon":true,"run_in_background":true}),
+    );
+    let id = parse_job_id(&r, "started background job ");
+    let (empty, err) = c.call("bash_snapshot", &json!({}));
+    assert!(!err && empty.contains("no active"), "{empty}");
+    for args in [
+        json!({"include_daemons":true}),
+        json!({"ids":[format!("%{id}"),id]}),
+    ] {
+        let (msg, err) = c.call("bash_snapshot", &args);
+        assert!(!err && msg.matches("running for").count() == 1, "{msg}");
+    }
+    c.call("bash_kill", &json!({"id":id}));
+    let (r, _) = c.call(
+        "bash",
+        &json!({"command":"echo snapshot-marker","run_in_background":true}),
+    );
+    let id = parse_job_id(&r, "started background job ");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let (msg, err) = c.call("bash_snapshot", &json!({"ids":[id]}));
+        assert!(!err && std::time::Instant::now() < deadline, "{msg}");
+        if msg.contains("exit 0") {
+            assert!(msg.contains("snapshot-marker\n"), "{msg}");
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let (msg, err) = c.call("bash_wait", &json!({"wait_ms":0}));
+    assert!(!err && msg.contains("no active"), "{msg}");
+}
+
+#[test]
 fn bash_wait_supports_any_all_and_ignores_daemons() {
     let dir = TempDir::new("wait-multi");
     let mut c = Client::start(dir.path());
@@ -713,6 +767,10 @@ fn mcp_2026_discover_with_pipelined_notification_before_tools_list() {
     );
     let discover_resp: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(discover_resp["id"], 1, "{discover_resp}");
+    assert_eq!(
+        discover_resp["result"]["capabilities"]["extensions"]["codex/connection-lease"],
+        json!({})
+    );
     assert!(discover_resp.get("error").is_none(), "{discover_resp}");
     assert_eq!(
         discover_resp["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
@@ -744,7 +802,16 @@ fn mcp_2026_discover_with_pipelined_notification_before_tools_list() {
         .map(|t| t["name"].as_str().unwrap().to_owned())
         .collect();
     names.sort();
-    assert_eq!(names, ["bash", "bash_kill", "bash_output", "bash_wait"]);
+    assert_eq!(
+        names,
+        [
+            "bash",
+            "bash_kill",
+            "bash_output",
+            "bash_snapshot",
+            "bash_wait"
+        ]
+    );
 
     // Verify a tool call also works cleanly under the 2026-07-28 inline-metadata lifecycle.
     let call_req = json!({
@@ -1217,5 +1284,345 @@ fn concurrent_bash_output_reads_do_not_duplicate_or_panic() {
     assert_eq!(
         token_hits, 1,
         "expected ATOMIC-TOKEN exactly once across concurrent waiting bash_output calls"
+    );
+}
+
+#[test]
+fn named_sessions_isolate_state_and_job_consumption() {
+    let dir = TempDir::new("named-sessions");
+    let mut c = Client::start(dir.path());
+    c.bash("export OWNER=default");
+    for name in ["left", "right"] {
+        let (text, err) = c.call("bash", &json!({"session": name, "command":format!("echo ${{OWNER:-unset}}; export OWNER={name}")}));
+        assert!(!err && text.starts_with("unset\n"), "{text}");
+    }
+    for name in ["left", "right"] {
+        let (text, err) = c.call(
+            "bash",
+            &json!({"session":name,"cwd":".","command":"echo $OWNER"}),
+        );
+        assert!(!err && text.starts_with(name), "{text}");
+    }
+    assert!(c.bash("echo $OWNER").starts_with("default\n"));
+    let (r, _) = c.call(
+        "bash",
+        &json!({"session":"left","command":"echo $OWNER","run_in_background":true}),
+    );
+    let id = parse_job_id(&r, "started background job ");
+    for tool in ["bash_output", "bash_kill", "bash_wait", "bash_snapshot"] {
+        let args = if matches!(tool, "bash_wait" | "bash_snapshot") {
+            json!({"session":"right","ids":[id]})
+        } else {
+            json!({"session":"right","id":id})
+        };
+        let (r, err) = c.call(tool, &args);
+        assert!(err && r.contains("no background job"), "{r}");
+    }
+    let (r, _) = c.call("bash_wait", &json!({"session":"right","wait_ms":0}));
+    assert!(r.contains("no active"), "{r}");
+    let (r, err) = c.call("bash_wait", &json!({"session":"left","wait_ms":5000}));
+    assert!(!err && r.contains("left\n") && r.contains("exit 0"), "{r}");
+}
+
+#[test]
+fn background_admission_rejects_before_launch_and_releases_capacity() {
+    let dir = TempDir::new("admission");
+    let mut c = Client::start_with_options(
+        dir.path(),
+        None,
+        &[("SHILL_MAX_BACKGROUND_JOBS", "1".as_ref())],
+    );
+    let (r, _) = c.call(
+        "bash",
+        &json!({"command":"sleep 0.8","run_in_background":true}),
+    );
+    let id = parse_job_id(&r, "started background job ");
+    let (r, err) = c.call(
+        "bash",
+        &json!({"command":"touch forbidden","run_in_background":true,"session":"other"}),
+    );
+    assert!(err && r.contains("SHILL_MAX_BACKGROUND_JOBS"), "{r}");
+    let (r, err) = c.call(
+        "bash",
+        &json!({"command":"echo daemon","run_in_background":true,"is_daemon":true}),
+    );
+    assert!(!err, "{r}");
+    c.call("bash_wait", &json!({"ids":[id],"wait_ms":5000}));
+    let (r, err) = c.call(
+        "bash",
+        &json!({"command":"echo accepted","run_in_background":true}),
+    );
+    assert!(!err, "{r}");
+    assert!(!dir.path().join("forbidden").exists());
+}
+
+#[test]
+fn saturated_foreground_does_not_delay_reads_or_background_dispatch() {
+    let dir = TempDir::new("dispatch");
+    let mut c = Client::start(dir.path());
+    for i in 0..16 {
+        c.next += 1;
+        c.send(&json!({"jsonrpc":"2.0","method":"tools/call","id":c.next,"params":{"name":"bash","arguments":{"command":format!("touch ready{i}; sleep 10"),"cwd":"."}}}));
+    }
+    let start = Instant::now();
+    while !(0..16).all(|i| dir.path().join(format!("ready{i}")).exists()) {
+        assert!(start.elapsed() < Duration::from_secs(8));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let start = Instant::now();
+    let (r, err) = c.call("bash", &json!({"command":"pwd","cwd":"."}));
+    assert!(!err && start.elapsed() < Duration::from_secs(4), "{r}");
+    let (r, err) = c.call(
+        "bash",
+        &json!({"command":"echo launched","run_in_background":true,"timeout_ms":2000}),
+    );
+    assert!(!err && start.elapsed() < Duration::from_secs(4), "{r}");
+    let id = parse_job_id(&r, "started background job ");
+    let (r, err) = c.call("bash_wait", &json!({"ids":[id],"wait_ms":5000}));
+    assert!(
+        !err && r.contains("launched\n") && r.contains("exit 0"),
+        "{r}"
+    );
+}
+
+#[test]
+#[cfg(windows)]
+fn background_completion_adopts_lingering_helpers() {
+    let dir = TempDir::new("bg-helper");
+    let mut c = Client::start(dir.path());
+    let (r, _) = c.call("bash", &json!({"session":"build","command":"cmd //c 'start /b ping -n 30 127.0.0.1 >nul'; echo compiled", "run_in_background":true}));
+    let id = parse_job_id(&r, "started background job ");
+    let (r, err) = c.call(
+        "bash_wait",
+        &json!({"session":"build","ids":[id],"wait_ms":5000}),
+    );
+    assert!(
+        !err && r.contains("compiled\n") && r.contains("exit 0"),
+        "{r}"
+    );
+    let helper = parse_job_id(&r, "tracked as daemon job ");
+    let (r, _) = c.call("bash_wait", &json!({"session":"build","wait_ms":0}));
+    assert_eq!(r, "no active background jobs");
+    let (r, err) = c.call("bash_kill", &json!({"session":"build","id":helper}));
+    assert!(!err && r.contains("(stopped)"), "{r}");
+}
+
+#[test]
+fn queued_stateful_cancellation_and_independent_session() {
+    let dir = TempDir::new("queued-cancel");
+    let mut c = Client::start(dir.path());
+    c.next += 1;
+    c.send(&json!({"jsonrpc":"2.0","method":"tools/call","id":c.next,
+        "params":{"name":"bash","arguments":{"command":"touch running; sleep 2; touch finished"}}}));
+    let start = Instant::now();
+    while !dir.path().join("running").exists() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    c.next += 1;
+    let queued = c.next;
+    c.send(&json!({"jsonrpc":"2.0","method":"tools/call","id":queued,
+        "params":{"name":"bash","arguments":{"command":"touch unwanted"}}}));
+    let (r, err) = c.call(
+        "bash",
+        &json!({"command":"export READY=yes; echo $READY","session":"second"}),
+    );
+    assert!(
+        !err && r.starts_with("yes\n") && !dir.path().join("finished").exists(),
+        "{r}"
+    );
+    c.send(&json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":queued,"reason":"cancel queued request"}}));
+    let (r, err) = c.call(
+        "bash",
+        &json!({"command":"export READY=yes; echo $READY","timeout_ms":1000}),
+    );
+    assert!(!err && r.starts_with("yes\n"), "{r}");
+    assert!(dir.path().join("finished").exists());
+    assert!(!dir.path().join("unwanted").exists());
+}
+
+#[test]
+fn promotions_share_capacity_and_respect_deadlines() {
+    let dir = TempDir::new("promote-cap");
+    let mut c = Client::start_with_options(
+        dir.path(),
+        None,
+        &[("SHILL_MAX_BACKGROUND_JOBS", "1".as_ref())],
+    );
+    let (r, _) = c.call("bash", &json!({"command":"sleep 30","wait_ms":10}));
+    let id = parse_job_id(&r, "still running as background job ");
+    let (r, err) = c.call(
+        "bash",
+        &json!({"command":"echo busy","run_in_background":true}),
+    );
+    assert!(err && r.contains("SHILL_MAX_BACKGROUND_JOBS"), "{r}");
+    let (r, _) = c.call(
+        "bash",
+        &json!({"command":"sleep 2","wait_ms":10,"timeout_ms":150}),
+    );
+    assert!(r.contains("timeout_ms 150"), "{r}");
+    let (r, _) = c.call(
+        "bash",
+        &json!({"command":"sleep 0.1; echo done","wait_ms":10}),
+    );
+    assert!(r.starts_with("done\n") && r.contains("exit 0"), "{r}");
+    c.call("bash_kill", &json!({"id":id}));
+}
+
+fn leased(lease: &str, name: &str, args: &Value) -> Value {
+    json!({"_meta":{"codex/connectionLease":lease},"name":name,"arguments":args})
+}
+
+#[test]
+fn codex_leases_isolate_tools_and_release_jobs() {
+    let dir = TempDir::new("lease-tools");
+    let events = dir.path().join("events");
+    let mut c = Client::start_with_options(
+        dir.path(),
+        None,
+        &[("SHILL_EVENTS_DIR", events.as_os_str())],
+    );
+    for id in ["one", "two"] {
+        c.request("codex/connection/open", &json!({"leaseId":id}));
+    }
+    c.request(
+        "tools/call",
+        &leased("one", "bash", &json!({"command":"export OWNER=one"})),
+    );
+    let result = c.request(
+        "tools/call",
+        &leased(
+            "two",
+            "bash",
+            &json!({"session":"one","command":"echo ${OWNER:-fresh}"}),
+        ),
+    );
+    assert!(
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("fresh\n"),
+        "{result}"
+    );
+    let result = c.request(
+        "tools/call",
+        &leased(
+            "one",
+            "bash",
+            &json!({"command":"echo $OWNER; sleep 30","run_in_background":true}),
+        ),
+    );
+    let job = parse_job_id(
+        result["content"][0]["text"].as_str().unwrap(),
+        "started background job ",
+    );
+    for name in ["bash_output", "bash_kill", "bash_wait", "bash_snapshot"] {
+        let args = if matches!(name, "bash_wait" | "bash_snapshot") {
+            json!({"ids":[job]})
+        } else {
+            json!({"id":job})
+        };
+        let r = c.request("tools/call", &leased("two", name, &args));
+        assert_eq!(r["isError"], true, "{r}");
+    }
+    let r = c.request(
+        "tools/call",
+        &leased("one", "bash_output", &json!({"id":job,"wait_ms":2000})),
+    );
+    assert!(
+        r["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("one\n"),
+        "{r}"
+    );
+    for _ in 0..2 {
+        c.request("codex/connection/release", &json!({"leaseId":"one"}));
+    }
+    let file = events.join(format!("server-{}.json", c.child.id()));
+    let snap: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert_eq!(snap["active"], json!([]));
+    let err = c.request_raw(
+        "tools/call",
+        &leased("one", "bash", &json!({"command":"touch stale"})),
+    );
+    assert_eq!(err["error"]["code"], -32602, "{err}");
+    assert!(!dir.path().join("stale").exists());
+    c.request("codex/connection/open", &json!({"leaseId":"one"}));
+    let r = c.request(
+        "tools/call",
+        &leased("one", "bash", &json!({"command":"echo ${OWNER:-fresh}"})),
+    );
+    assert!(
+        r["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("fresh\n"),
+        "{r}"
+    );
+}
+
+#[test]
+fn lease_release_cancels_running_and_queued_commands() {
+    let dir = TempDir::new("lease-cancel");
+    let mut c = Client::start(dir.path());
+    c.request("codex/connection/open", &json!({"leaseId":"one"}));
+    for command in ["touch started; sleep 10; touch unwanted", "touch unwanted"] {
+        c.next += 1;
+        c.send(&json!({"jsonrpc":"2.0","method":"tools/call","id":c.next,
+            "params":leased("one","bash",&json!({"command":command}))}));
+        let start = Instant::now();
+        while !dir.path().join("started").exists() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let start = Instant::now();
+    c.request("codex/connection/release", &json!({"leaseId":"one"}));
+    assert!(start.elapsed() < Duration::from_secs(4));
+    assert!(c.bash("echo alive").starts_with("alive\n"));
+    assert!(!dir.path().join("unwanted").exists());
+}
+
+#[test]
+fn configured_capacity_and_queue_metrics() {
+    let dir = TempDir::new("queue-metrics");
+    let path = dir.path().join("metrics.jsonl");
+    let mut c = Client::start_with_options(
+        dir.path(),
+        None,
+        &[
+            ("SHILL_MAX_ISOLATED_WORKERS", "1".as_ref()),
+            ("SHILL_MCP_METRICS", path.as_os_str()),
+        ],
+    );
+    c.next += 1;
+    c.send(&json!({"jsonrpc":"2.0","id":c.next,"method":"tools/call",
+        "params":{"name":"bash","arguments":{"cwd":".","command":"touch started; sleep 1"}}}));
+    let start = Instant::now();
+    while !dir.path().join("started").exists() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(c.bash("echo reserved").starts_with("reserved\n"));
+    let (r, err) = c.call(
+        "bash",
+        &json!({"command":"sleep 0.05","cwd":".","timeout_ms":500}),
+    );
+    assert!(!err && r.contains("exit 0"), "{r}");
+    let data = std::fs::read_to_string(path).unwrap();
+    assert!(!data.contains("sleep") && !data.contains("reserved"));
+    let rows: Vec<Value> = data
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(rows.iter().any(|r| r["lane"] == "read_reserve"));
+    assert!(
+        rows.iter().any(|r| r["lane"] == "isolated"
+            && r["capacity"] == 1
+            && r["occupied_at_admission"] == 1
+            && r["queue_us"].as_u64().unwrap() > 100_000
+            && r["busy_us"].as_u64().unwrap() > 10_000),
+        "{data}"
     );
 }

@@ -33,6 +33,8 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ActiveJobRecord {
+    #[serde(default)]
+    pub session: Option<String>,
     pub id: u32,
     pub command: String,
     pub cwd: String,
@@ -53,6 +55,8 @@ pub(crate) struct CompletedJobInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CompletedJobRecord {
+    #[serde(default)]
+    pub session: Option<String>,
     pub event_id: String,
     pub id: u32,
     pub command: String,
@@ -67,6 +71,8 @@ pub(crate) struct CompletedJobRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ServerSnapshot {
+    #[serde(default)]
+    owner: Option<String>,
     server_pid: u32,
     #[serde(default)]
     server_started_100ns: Option<u64>,
@@ -91,6 +97,14 @@ struct HookInput {
     cwd: String,
     #[serde(default)]
     termination_reason: String,
+}
+
+fn hook_owner() -> Option<String> {
+    crate::util::env_var("SESSION_ID").or_else(|| {
+        std::env::var("T3CODE_THREAD_ID")
+            .ok()
+            .filter(|id| !id.is_empty())
+    })
 }
 
 pub(crate) fn events_dir() -> PathBuf {
@@ -282,6 +296,8 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T) {
 }
 
 struct SpoolState {
+    dirty: bool,
+    closed: bool,
     snapshot: ServerSnapshot,
     /// Job IDs already acknowledged or killed (prevents out-of-order `record_completed` from
     /// republishing an unacknowledged event after a concurrent `bash_wait`/`bash_output`/`bash_kill`).
@@ -292,6 +308,7 @@ struct SpoolState {
 pub(crate) struct Spool {
     path: PathBuf,
     state: Mutex<SpoolState>,
+    writer: Mutex<()>,
 }
 
 impl Spool {
@@ -299,6 +316,7 @@ impl Spool {
         let pid = std::process::id();
         let path = dir.join(format!("server-{pid}.json"));
         let snap = ServerSnapshot {
+            owner: hook_owner(),
             server_pid: pid,
             server_started_100ns: current_process_start_100ns(),
             cwd: display_path(cwd),
@@ -307,7 +325,10 @@ impl Spool {
         };
         let spool = Self {
             path,
+            writer: Mutex::new(()),
             state: Mutex::new(SpoolState {
+                dirty: false,
+                closed: false,
                 snapshot: snap,
                 acked_ids: HashSet::new(),
             }),
@@ -323,7 +344,7 @@ impl Spool {
             return;
         }
         guard.snapshot.cwd = formatted;
-        atomic_write_json(&self.path, &guard.snapshot);
+        self.publish(guard);
     }
 
     pub(crate) fn record_started(&self, record: ActiveJobRecord) {
@@ -331,11 +352,17 @@ impl Spool {
         guard.acked_ids.remove(&record.id);
         guard.snapshot.active.retain(|j| j.id != record.id);
         guard.snapshot.active.push(record);
-        atomic_write_json(&self.path, &guard.snapshot);
+        self.publish(guard);
     }
 
     pub(crate) fn record_completed(&self, input: CompletedJobInput) {
         let mut guard = lock_unpoisoned(&self.state);
+        let session = guard
+            .snapshot
+            .active
+            .iter()
+            .find(|job| job.id == input.id)
+            .and_then(|job| job.session.clone());
         guard.snapshot.active.retain(|j| j.id != input.id);
         let finished_unix_ms = unix_ms_now();
         let event_id = format!(
@@ -344,6 +371,7 @@ impl Spool {
         );
         let already_acked = guard.acked_ids.contains(&input.id);
         guard.snapshot.completed.push(CompletedJobRecord {
+            session,
             event_id,
             id: input.id,
             command: input.command,
@@ -369,7 +397,18 @@ impl Spool {
                 .collect();
             guard.acked_ids.retain(|id| keep.contains(id));
         }
-        atomic_write_json(&self.path, &guard.snapshot);
+        self.publish(guard);
+    }
+
+    pub(crate) fn release_jobs(&self, ids: &HashSet<u32>) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut guard = lock_unpoisoned(&self.state);
+        guard.acked_ids.retain(|id| !ids.contains(id));
+        guard.snapshot.active.retain(|j| !ids.contains(&j.id));
+        guard.snapshot.completed.retain(|j| !ids.contains(&j.id));
+        self.publish(guard);
     }
 
     pub(crate) fn record_killed(&self, id: u32) {
@@ -381,7 +420,7 @@ impl Spool {
                 item.acked = true;
             }
         }
-        atomic_write_json(&self.path, &guard.snapshot);
+        self.publish(guard);
     }
 
     pub(crate) fn ack_job(&self, id: u32) {
@@ -404,17 +443,39 @@ impl Spool {
             }
         }
         if changed {
-            atomic_write_json(&self.path, &guard.snapshot);
+            self.publish(guard);
         }
     }
 
     pub(crate) fn cleanup(&self) {
+        let _writer = lock_unpoisoned(&self.writer);
+        lock_unpoisoned(&self.state).closed = true;
         let _ = std::fs::remove_file(&self.path);
     }
 
     fn flush(&self) {
-        let guard = lock_unpoisoned(&self.state);
-        atomic_write_json(&self.path, &guard.snapshot);
+        self.publish(lock_unpoisoned(&self.state));
+    }
+
+    // Keep publication ordered and visible before returning to the caller. A writer
+    // waiting behind a slow rename picks up all updates accumulated in the meantime.
+    fn publish(&self, mut guard: std::sync::MutexGuard<'_, SpoolState>) {
+        guard.dirty = true;
+        drop(guard);
+        // The MCP server uses a multithread runtime. Hand off other runnable tasks
+        // while doing synchronous file I/O. Hook tests also call this outside Tokio.
+        tokio::task::block_in_place(|| {
+            let _writer = lock_unpoisoned(&self.writer);
+            let snapshot = {
+                let mut guard = lock_unpoisoned(&self.state);
+                if guard.closed || !guard.dirty {
+                    return;
+                }
+                guard.dirty = false;
+                guard.snapshot.clone()
+            };
+            atomic_write_json(&self.path, &snapshot);
+        });
     }
 }
 
@@ -464,6 +525,7 @@ fn is_spool_file_fresh(path: &Path, now: SystemTime, max_age: Duration) -> bool 
 
 fn collect_live_state(
     dir: &Path,
+    conv_id: &str,
     normalized_targets: &[String],
     delivered: &HashSet<String>,
     prune_cursors: bool,
@@ -472,6 +534,7 @@ fn collect_live_state(
     let Ok(entries) = std::fs::read_dir(dir) else {
         return (Vec::new(), Vec::new());
     };
+    let owner = hook_owner();
     let now = SystemTime::now();
     let cursor_ttl = Duration::from_secs(CURSOR_TTL_SECS);
     let mut active = Vec::new();
@@ -510,7 +573,17 @@ fn collect_live_state(
             let _ = std::fs::remove_file(&path);
             continue;
         }
+        // Legacy servers with no owner keep workspace matching. Never claim a
+        // different thread's jobs merely because its workspace overlaps ours.
+        if let Some(server_owner) = snap.owner.as_deref()
+            && server_owner != owner.as_deref().unwrap_or(conv_id)
+        {
+            continue;
+        }
         for job in snap.active {
+            if job.session.as_deref().is_some_and(|name| name != conv_id) {
+                continue;
+            }
             let cwd = if job.cwd.is_empty() {
                 &snap.cwd
             } else {
@@ -521,6 +594,9 @@ fn collect_live_state(
             }
         }
         for ev in snap.completed {
+            if ev.session.as_deref().is_some_and(|name| name != conv_id) {
+                continue;
+            }
             let cwd = if ev.cwd.is_empty() {
                 &snap.cwd
             } else {
@@ -588,6 +664,7 @@ fn poll_and_deliver(
     let delivered: HashSet<String> = cursor.delivered.iter().cloned().collect();
     let (active, completed) = collect_live_state(
         dir,
+        conv_id,
         normalized_targets,
         &delivered,
         prune_cursors,
@@ -787,6 +864,7 @@ mod tests {
         assert_eq!(handle_pre_invocation(&dir, &input), serde_json::json!({}));
 
         spool.record_started(ActiveJobRecord {
+            session: None,
             id: 1,
             command: "echo done".into(),
             cwd: display_path(&work),
@@ -815,6 +893,40 @@ mod tests {
         assert_eq!(handle_pre_invocation(&dir, &input), serde_json::json!({}));
         spool.cleanup();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_workspace_filters_other_sessions_and_threads() {
+        let dir = temp_events_dir("owners");
+        let spool = Spool::new(&dir, &dir);
+        spool.record_started(ActiveJobRecord {
+            session: Some("mine".into()),
+            id: 1,
+            command: "build".into(),
+            cwd: display_path(&dir),
+            is_daemon: false,
+            started_unix_ms: unix_ms_now(),
+        });
+        let collect =
+            |name| collect_live_state(&dir, name, &[], &HashSet::new(), false, &mut HashMap::new());
+        assert_eq!(collect("mine").0.len(), 1);
+        assert!(collect("other").0.is_empty());
+        spool.record_completed(CompletedJobInput {
+            id: 1,
+            command: "build".into(),
+            cwd: display_path(&dir),
+            is_daemon: false,
+            exit_code: Some(0),
+            duration_ms: 1,
+            output_tail: String::new(),
+        });
+        assert!(collect("other").1.is_empty());
+        assert_eq!(collect("mine").1.len(), 1);
+        lock_unpoisoned(&spool.state).snapshot.owner = Some("unrelated-thread".into());
+        spool.flush();
+        assert!(collect("mine").1.is_empty());
+        spool.cleanup();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -852,6 +964,7 @@ mod tests {
 
         // Daemon job does not block stop.
         spool.record_started(ActiveJobRecord {
+            session: None,
             id: 1,
             command: "dev-server".into(),
             cwd: display_path(&work),
@@ -868,6 +981,7 @@ mod tests {
 
         // Non-daemon job does not block USER_CANCELED.
         spool.record_started(ActiveJobRecord {
+            session: None,
             id: 2,
             command: "build".into(),
             cwd: display_path(&work),
@@ -995,6 +1109,7 @@ mod tests {
             // and cleaned up during collection.
             let stale_spool = dir.join(format!("server-{pid}.json"));
             let snap = ServerSnapshot {
+                owner: hook_owner(),
                 server_pid: pid,
                 server_started_100ns: Some(actual.wrapping_sub(1)),
                 cwd: display_path(&dir),
@@ -1005,7 +1120,7 @@ mod tests {
             assert!(stale_spool.exists());
 
             let mut cache = HashMap::new();
-            let _ = collect_live_state(&dir, &[], &HashSet::new(), false, &mut cache);
+            let _ = collect_live_state(&dir, "", &[], &HashSet::new(), false, &mut cache);
             assert!(
                 !stale_spool.exists(),
                 "stale spool with mismatched process start time should be removed"

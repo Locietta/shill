@@ -118,7 +118,7 @@ fn help_header() -> String {
 shill {}: native Bash for Windows, for coding agents (https://github.com/Locietta/shill)
 
   bash.exe -c 'COMMAND'    run a command          bash.exe SCRIPT [ARGS]   run a script
-  bash.exe --mcp           an MCP server on stdin/stdout (tools: bash, bash_wait, bash_output, bash_kill)
+  bash.exe --mcp           an MCP server on stdin/stdout (tools: bash, bash_wait, bash_snapshot, bash_output, bash_kill)
   bash.exe --hook <event>  Antigravity lifecycle hook handler (pre-invocation, stop)
   bash.exe --doctor        check bundled tools, PATH, toolchains, and agent harness configs
 

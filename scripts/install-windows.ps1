@@ -11,6 +11,7 @@
 # - -Antigravity registers shill's MCP server in ~\.gemini\config\mcp_config.json and
 #   background-job lifecycle hooks (`shill.exe --hook pre-invocation|stop`) in
 #   ~\.gemini\config\hooks.json; old files are kept as .bak.
+#   -AntigravityWaitBackground always|off explicitly sets agy's native bash_wait scheduling.
 # - -Mcp registers shill's MCP server (`bash.exe --mcp`) with Codex CLI (~\.codex\config.toml),
 #   Gemini CLI (~\.gemini\settings.json) and/or Claude Desktop
 #   (%APPDATA%\Claude\claude_desktop_config.json): harnesses whose own shell is PowerShell,
@@ -24,6 +25,8 @@ param(
     [switch] $AddToPath,
     [switch] $ClaudeCode,
     [switch] $Antigravity,
+    [ValidateSet('off', 'always')]
+    [string] $AntigravityWaitBackground,
     [switch] $Uninstall,
     # codex, gemini, claude (Claude Desktop), comma-separated.
     [string[]] $Mcp = @(),
@@ -38,6 +41,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($AntigravityWaitBackground -and -not $Antigravity) { throw '-AntigravityWaitBackground requires -Antigravity' }
 
 if ($Uninstall) {
     if (Test-Path $Destination) {
@@ -114,28 +118,65 @@ if ($Mcp -contains 'codex') {
     $text = if (Test-Path $CodexConfig) { Copy-Item $CodexConfig "$CodexConfig.bak" -Force; Get-Content -Raw $CodexConfig } else { '' }
     # Replace an earlier [mcp_servers.shill] table (up to the next table), then append ours.
     $text = [regex]::Replace($text, '(?ms)^\[mcp_servers\.shill\]\r?\n.*?(?=^\[|\z)', '')
-    $toml = "`n[mcp_servers.shill]`ncommand = '$bash'`nargs = [""--mcp""]`nstartup_timeout_sec = 30`ntool_timeout_sec = 660`n"
+    $toml = "`n[mcp_servers.shill]`ncommand = '$bash'`nargs = [""--mcp""]`nstartup_timeout_sec = 30`ntool_timeout_sec = 660`nsupports_parallel_tool_calls = true`n"
     [IO.File]::WriteAllText($CodexConfig, $text.TrimEnd() + "`n" + $toml, (New-Object Text.UTF8Encoding $false))
     "Codex CLI: shill's MCP server added to $CodexConfig"
 }
 
-# Adds shill to a JSON settings file's "mcpServers" (Gemini CLI, Claude Desktop), keeping the
-# rest; the old file is kept as .bak.
-function Add-JsonMcpServer([string] $file, [hashtable] $extra) {
-    New-Item -ItemType Directory -Force (Split-Path $file) | Out-Null
-    $settings = if (Test-Path $file) {
-        Copy-Item $file "$file.bak" -Force
-        Get-Content -Raw $file | ConvertFrom-Json
-    } else { [pscustomobject]@{} }
-    if (-not $settings.PSObject.Properties['mcpServers']) {
-        $settings | Add-Member -NotePropertyName mcpServers -NotePropertyValue ([pscustomobject]@{})
+function Read-JsonSettings([string] $file) {
+    if (-not (Test-Path -LiteralPath $file)) { return [pscustomobject]@{} }
+    $settings = Get-Content -Raw -Encoding UTF8 -LiteralPath $file | ConvertFrom-Json
+    if ($settings -isnot [pscustomobject]) { throw "Expected a JSON object in $file" }
+    return $settings
+}
+
+$writeSequence = 0
+function Write-JsonSettings([string] $file, $settings) {
+    $file = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($file)
+    [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($file)) | Out-Null
+    $script:writeSequence++
+    $temp = "$file.$PID.$script:writeSequence.tmp"
+    try {
+        [IO.File]::WriteAllText($temp, ($settings | ConvertTo-Json -Depth 100), (New-Object Text.UTF8Encoding $false))
+        if ([IO.File]::Exists($file)) { [IO.File]::Replace($temp, $file, "$file.bak") }
+        else { [IO.File]::Move($temp, $file) }
+    } finally { [IO.File]::Delete($temp) }
+}
+
+function Get-SettingsObject($parent, [string] $key) {
+    if (-not $parent.PSObject.Properties[$key]) {
+        $parent | Add-Member -NotePropertyName $key -NotePropertyValue ([pscustomobject]@{})
     }
-    $server = [ordered]@{ command = $bash; args = @('--mcp') }
-    foreach ($k in $extra.Keys) { $server[$k] = $extra[$k] }
-    $server = [pscustomobject]$server
-    if ($settings.mcpServers.PSObject.Properties['shill']) { $settings.mcpServers.shill = $server }
-    else { $settings.mcpServers | Add-Member -NotePropertyName shill -NotePropertyValue $server }
-    [IO.File]::WriteAllText($file, ($settings | ConvertTo-Json -Depth 32), (New-Object Text.UTF8Encoding $false))
+    if ($parent.$key -isnot [pscustomobject]) { throw "Expected a JSON object for $key" }
+    return $parent.$key
+}
+
+function Add-JsonMcpServer([string] $file, [hashtable] $extra, [switch] $Agy) {
+    $settings = Read-JsonSettings $file
+    $server = Get-SettingsObject (Get-SettingsObject $settings 'mcpServers') 'shill'
+    $server | Add-Member -Force -NotePropertyName command -NotePropertyValue $bash
+    if (-not $Agy -or $server.args -notcontains '--mcp') {
+        $server | Add-Member -Force -NotePropertyName args -NotePropertyValue @('--mcp')
+    }
+    foreach ($k in $extra.Keys) { $server | Add-Member -Force -NotePropertyName $k -NotePropertyValue $extra[$k] }
+    if ($Agy) {
+        # Give a maximum-length wait time to return its result. Respect custom limits.
+        if (-not $server.PSObject.Properties['timeoutSeconds'] -or $server.timeoutSeconds -eq 600) {
+            $server | Add-Member -Force -NotePropertyName timeoutSeconds -NotePropertyValue 660
+        }
+        $tools = Get-SettingsObject $server 'tools'
+        foreach ($name in 'bash', 'bash_wait', 'bash_snapshot', 'bash_output', 'bash_kill') {
+            $tool = Get-SettingsObject $tools $name
+            if (-not $tool.PSObject.Properties['eager']) {
+                $tool | Add-Member -NotePropertyName eager -NotePropertyValue $true
+            }
+        }
+        if ($AntigravityWaitBackground -or -not $tools.bash_wait.PSObject.Properties['background']) {
+            $mode = if ($AntigravityWaitBackground) { $AntigravityWaitBackground.ToLowerInvariant() } else { 'always' }
+            $tools.bash_wait | Add-Member -Force -NotePropertyName background -NotePropertyValue $mode
+        }
+    }
+    Write-JsonSettings $file $settings
 }
 
 if ($Mcp -contains 'gemini') {
@@ -149,26 +190,41 @@ if ($Mcp -contains 'claude') {
 }
 
 if ($Antigravity) {
-    Add-JsonMcpServer $AntigravityMcpConfig @{}
-    New-Item -ItemType Directory -Force (Split-Path $AntigravityHooksConfig) | Out-Null
-    $hooks = if (Test-Path $AntigravityHooksConfig) {
-        Copy-Item $AntigravityHooksConfig "$AntigravityHooksConfig.bak" -Force
-        Get-Content -Raw $AntigravityHooksConfig | ConvertFrom-Json
-    } else { [pscustomobject]@{} }
-    $entry = [pscustomobject]@{
-        PreInvocation = @([pscustomobject]@{
-            type = 'command'
-            command = "`"$shill`" --hook pre-invocation"
-            timeout = 10
-        })
-        Stop = @([pscustomobject]@{
-            type = 'command'
-            command = "`"$shill`" --hook stop"
-            timeout = 260
-        })
+    $hooks = Read-JsonSettings $AntigravityHooksConfig
+    $entry = Get-SettingsObject $hooks 'shill-background-jobs'
+    foreach ($event in 'PreInvocation', 'Stop') {
+        $action = if ($event -eq 'Stop') { 'stop' } else { 'pre-invocation' }
+        $timeout = if ($event -eq 'Stop') { 260 } else { 10 }
+        # The current group takes precedence when both registrations exist.
+        $pattern = '^"?(?:[^"]*[\\/])?(?:bash|shill)\.exe"?\s+--hook\s+' + $action + '(?:\s+--wait-secs\s+(\d+))?\s*$'
+        $command = $null
+        foreach ($group in $entry, $hooks.'shill-async-jobs') {
+            if (-not $group -or -not $group.PSObject.Properties[$event]) { continue }
+            $keep = @()
+            foreach ($hook in $group.$event) {
+                if ($hook.type -ne 'command' -or $hook.command -notmatch $pattern) {
+                    $keep += $hook
+                } elseif (-not $command) {
+                    $command = $hook
+                    if ($Matches[1] -and $Matches[1] -ne '240') { $action += ' --wait-secs ' + $Matches[1] }
+                }
+            }
+            if ($keep.Count) { $group.$event = $keep }
+            else { $group.PSObject.Properties.Remove($event) }
+        }
+        if (-not $command) { $command = [pscustomobject]@{ type = 'command'; command = '' } }
+        $command.command = '"{0}" --hook {1}' -f $shill, $action
+        if (-not $command.PSObject.Properties['timeout'] -or $command.timeout -in 5, 250) {
+            $command | Add-Member -Force -NotePropertyName timeout -NotePropertyValue $timeout
+        }
+        $commands = @($command)
+        if ($entry.PSObject.Properties[$event]) { $commands += $entry.$event }
+        $entry | Add-Member -Force -NotePropertyName $event -NotePropertyValue $commands
     }
-    if ($hooks.PSObject.Properties['shill-background-jobs']) { $hooks.'shill-background-jobs' = $entry }
-    else { $hooks | Add-Member -NotePropertyName 'shill-background-jobs' -NotePropertyValue $entry }
-    [IO.File]::WriteAllText($AntigravityHooksConfig, ($hooks | ConvertTo-Json -Depth 32), (New-Object Text.UTF8Encoding $false))
+    if ($hooks.'shill-async-jobs' -and -not @($hooks.'shill-async-jobs'.PSObject.Properties).Count) {
+        $hooks.PSObject.Properties.Remove('shill-async-jobs')
+    }
+    Add-JsonMcpServer $AntigravityMcpConfig @{} -Agy
+    Write-JsonSettings $AntigravityHooksConfig $hooks
     "Antigravity: MCP server ($AntigravityMcpConfig) and lifecycle hooks ($AntigravityHooksConfig) configured"
 }

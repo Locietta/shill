@@ -183,11 +183,14 @@ jobs:
         shell: pwsh
         run: |
           $dest = Join-Path $env:RUNNER_TEMP "shill-install-check"
-          pwsh scripts/install-windows.ps1 -Zip dist\shill-windows-x64.zip -Destination $dest
+          $config = Join-Path $env:RUNNER_TEMP "shill-codex-check.toml"
+          pwsh scripts/install-windows.ps1 -Zip dist\shill-windows-x64.zip -Destination $dest -Mcp codex -CodexConfig $config
+          if ($LASTEXITCODE -ne 0 -or (Get-Content $config) -notcontains 'supports_parallel_tool_calls = true') { throw "Codex parallel dispatch missing" }
           & (Join-Path $dest "bash.exe") --version
           if ($LASTEXITCODE -ne 0) { throw "installed bash.exe failed" }
           & (Join-Path $dest "shill.exe") --version
           if ($LASTEXITCODE -ne 0) { throw "installed shill.exe failed" }
+          & ./tests/antigravity-install.ps1 -Zip dist\shill-windows-x64.zip
       - name: Distribution checks (no Git on PATH)
         shell: pwsh
         run: |

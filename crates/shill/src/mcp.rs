@@ -6,6 +6,7 @@
 //!   killing them!) unless an explicit hard `timeout_ms` is hit.
 //! - `bash_wait`: waits on one, several, or all active background jobs (`mode: "any" | "all"`)
 //!   with event-driven wakeups and MCP `notifications/progress` heartbeats.
+//! - `bash_snapshot`: checks jobs immediately, even when the host backgrounds waits.
 //! - `bash_output`: reads a background job's new output and status.
 //! - `bash_kill`: stops a background job and its entire process tree.
 //!
@@ -57,7 +58,27 @@ const PROGRESS_INTERVAL_SECS: u64 = 5;
 /// Maximum number of warm isolated workers kept in the pool.
 const MAX_ISOLATED_WORKERS: usize = 8;
 /// Maximum concurrent isolated worker executions (bounds burst process spawning).
-const MAX_CONCURRENT_ISOLATED: usize = MAX_ISOLATED_WORKERS * 2;
+const DEFAULT_MAX_ISOLATED: usize = 16;
+const READ_RESERVE: usize = 2;
+const BACKGROUND_DISPATCH: usize = 4;
+const LEASE_KEY: &str = "codex/connectionLease";
+
+fn capacity(setting: &str) -> std::io::Result<Option<usize>> {
+    crate::util::env_var(setting)
+        .map(|raw| {
+            raw.parse::<usize>()
+                .ok()
+                .filter(|n| (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(n))
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("SHILL_{setting} must be a positive semaphore capacity"),
+                    )
+                })
+        })
+        .transpose()
+}
+
 /// Maximum number of already-reported finished background jobs retained in memory/disk.
 const MAX_FINISHED_JOBS: usize = 32;
 /// Characters of each stream a result shows: the head and, mostly, the tail.
@@ -81,9 +102,10 @@ commands and `cwd`-scoped calls run in parallel without blocking each other. Com
 run past `wait_ms` (default 120000) automatically move to the background instead of being \
 killed (pass explicit `timeout_ms` for a hard kill limit). Use `run_in_background` to start \
 parallel jobs or servers (set `is_daemon: true` for long-lived servers), `bash_wait` to wait \
-for any/all background jobs without polling (pass `wait_ms: 0, include_daemons: true` to list \
+for any/all background jobs without polling, `bash_snapshot` for immediate status (pass `include_daemons: true` to list \
 all active jobs including daemons), `bash_output` to read incremental output, and `bash_kill` \
-to stop a job.";
+to stop a job. Codex leases isolate shell state and jobs automatically. Other callers can pass a distinct stable `session` name \
+on all tools to isolate shell state and jobs.";
 
 /// The `bash` tool's description; `{tools}` is what [`tools_here`] says.
 const BASH_DESCRIPTION: &str = "\
@@ -192,6 +214,9 @@ fn detect_tools_here() -> String {
 /// Arguments of `bash`.
 #[derive(Deserialize, JsonSchema)]
 pub struct BashArgs {
+    /// Optional shell name for shared connections without a host lease. Use it on all tools.
+    #[serde(default)]
+    pub session: Option<String>,
     /// The command, in Bash.
     pub command: String,
     /// Optional working directory for this call only (does not change the session's cwd, and
@@ -298,9 +323,27 @@ fn default_wait_ms() -> u64 {
     DEFAULT_WAIT_MS
 }
 
+/// Arguments of `bash_snapshot`.
+#[derive(Deserialize, JsonSchema)]
+pub struct SnapshotArgs {
+    /// Use the same shell name as the command that started the jobs.
+    pub session: Option<String>,
+    /// Job ids to check. Omit or pass empty for all active non-daemon jobs.
+    pub ids: Option<Vec<FlexibleJobId>>,
+    /// Include daemon jobs when selecting all active jobs.
+    #[serde(default)]
+    pub include_daemons: bool,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub other: HashMap<String, serde_json::Value>,
+}
+
 /// Arguments of `bash_wait`.
 #[derive(Deserialize, JsonSchema)]
 pub struct WaitArgs {
+    /// Optional shell name for shared connections without a host lease. Use it on all tools.
+    #[serde(default)]
+    pub session: Option<String>,
     /// Background job ids to wait for. Omit or pass empty to wait on all active non-daemon jobs.
     #[serde(default)]
     pub ids: Option<Vec<FlexibleJobId>>,
@@ -308,7 +351,7 @@ pub struct WaitArgs {
     /// watched job finishes.
     #[serde(default)]
     pub mode: Option<WaitMode>,
-    /// Maximum milliseconds to wait (default 120000, max 600000; 0 returns an immediate snapshot).
+    /// Maximum milliseconds to wait (default 120000, max 600000; use bash_snapshot for immediate checks, or 0 for compatibility).
     #[serde(default = "default_wait_ms")]
     #[schemars(default = "default_wait_ms", with = "i64")]
     pub wait_ms: u64,
@@ -325,6 +368,9 @@ pub struct WaitArgs {
 /// Arguments of `bash_output`.
 #[derive(Deserialize, JsonSchema)]
 pub struct OutputArgs {
+    /// Optional shell name for shared connections without a host lease. Use it on all tools.
+    #[serde(default)]
+    pub session: Option<String>,
     /// The job id `bash` returned.
     #[serde(alias = "job_id", alias = "bash_id", alias = "shell_id")]
     pub id: FlexibleJobId,
@@ -342,6 +388,9 @@ pub struct OutputArgs {
 /// Arguments of `bash_kill`.
 #[derive(Deserialize, JsonSchema)]
 pub struct KillArgs {
+    /// Optional shell name for shared connections without a host lease. Use it on all tools.
+    #[serde(default)]
+    pub session: Option<String>,
     /// The job id `bash` returned.
     #[serde(alias = "job_id", alias = "bash_id", alias = "shell_id")]
     pub id: FlexibleJobId,
@@ -405,6 +454,7 @@ struct FinishedInfo {
     exit_code: Option<i32>,
     timed_out: bool,
     duration_ms: u64,
+    daemon_id: Option<u32>,
 }
 
 struct Job {
@@ -412,8 +462,9 @@ struct Job {
     /// release the Windows Job Object kernel handle.
     tree: Option<Arc<tree::Tree>>,
     /// Serializes cursor reads/advances for this job across concurrent `bash_output` / `bash_wait`
-    /// calls without holding `Server::jobs` across blocking file I/O.
+    /// calls without holding `Session::jobs` across blocking file I/O.
     io_lock: Arc<tokio::sync::Mutex<()>>,
+    done: Arc<tokio::sync::Notify>,
     command: String,
     is_daemon: bool,
     started: Instant,
@@ -427,26 +478,109 @@ struct Job {
     killed: bool,
 }
 
+struct Session {
+    name: Option<String>,
+    // Only leased sessions have a separate output directory and release lifecycle.
+    lease_dir: Option<PathBuf>,
+    released: tokio::sync::watch::Sender<bool>,
+    dispatch: tokio::sync::RwLock<()>,
+    snapshot: std::sync::RwLock<Arc<SessionSnapshot>>,
+    // The lock also serializes changes to this shell's committed snapshot.
+    worker: tokio::sync::Mutex<Option<WarmWorker>>,
+    jobs: std::sync::Mutex<HashMap<u32, Job>>,
+    job_notify: Arc<tokio::sync::Notify>,
+}
+
+impl Session {
+    fn new(initial: Arc<SessionSnapshot>, name: Option<String>) -> Self {
+        Self {
+            name,
+            lease_dir: None,
+            released: tokio::sync::watch::channel(false).0,
+            dispatch: Default::default(),
+            snapshot: std::sync::RwLock::new(initial),
+            worker: Default::default(),
+            jobs: Default::default(),
+            job_notify: Arc::default(),
+        }
+    }
+
+    fn output_dir<'a>(&'a self, server: &'a Server) -> &'a Path {
+        self.lease_dir.as_deref().unwrap_or(&server.dir)
+    }
+
+    async fn closed(&self) {
+        let _ = self
+            .released
+            .subscribe()
+            .wait_for(|released| *released)
+            .await;
+    }
+
+    fn current_snapshot(&self) -> Arc<SessionSnapshot> {
+        Arc::clone(&self.snapshot.read().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // Monitors and pending output reads may retain file handles beyond release.
+        // Remove the private directory once the final owner is gone.
+        if let Some(dir) = &self.lease_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+// One JSON line per admission, including cancellation after admission. No command
+// arguments, directories, lease identifiers, or output go into scheduling metrics.
+struct WorkerSample<'a> {
+    file: &'a std::sync::Mutex<std::fs::File>,
+    lane: &'static str,
+    capacity: usize,
+    occupied: usize,
+    queued: Instant,
+    admitted: Instant,
+}
+
+impl Drop for WorkerSample<'_> {
+    fn drop(&mut self) {
+        use std::io::Write as _;
+        let mut line = serde_json::json!({
+            "unix_ms": unix_ms_now(),
+            "pid": std::process::id(),
+            "lane": self.lane,
+            "capacity": self.capacity,
+            "occupied_at_admission": self.occupied,
+            "queue_us": self.admitted.duration_since(self.queued).as_micros(),
+            "busy_us": self.admitted.elapsed().as_micros(),
+        })
+        .to_string();
+        line.push('\n');
+        let _ = lock_unpoisoned(self.file).write_all(line.as_bytes());
+    }
+}
+
 /// The server.
 #[derive(Clone)]
 pub struct Server {
     shell: PathBuf,
     dir: PathBuf,
     cwd_settled: Arc<tokio::sync::OnceCell<()>>,
-    /// Immutable committed session snapshot; locked only for nanoseconds.
-    snapshot: Arc<std::sync::RwLock<Arc<SessionSnapshot>>>,
-    /// One-shot startup note delivered on the first `bash` call.
+    initial: Arc<std::sync::RwLock<Arc<SessionSnapshot>>>,
+    default_session: Arc<Session>,
+    sessions: Arc<std::sync::Mutex<HashMap<String, Arc<Session>>>>,
+    leases: Arc<std::sync::Mutex<HashMap<String, Arc<Session>>>>,
+    isolated_limit: usize,
+    metrics: Option<Arc<std::sync::Mutex<std::fs::File>>>,
     startup_note: Arc<std::sync::Mutex<Option<String>>>,
-    /// Serializes stateful session commands without blocking isolated or background calls.
-    mutating_gate: Arc<tokio::sync::Mutex<()>>,
-    /// Persistent warm worker for serialized session commands (accessed under `mutating_gate`).
-    session_worker: Arc<tokio::sync::Mutex<Option<WarmWorker>>>,
+    read_reserve: Arc<tokio::sync::Semaphore>,
+    background_dispatch: Arc<tokio::sync::Semaphore>,
+    background_slots: Option<Arc<tokio::sync::Semaphore>>,
     /// Bounded pool of warm workers for concurrent isolated (`cwd` / readonly) commands.
     isolated_pool: Arc<tokio::sync::Mutex<Vec<WarmWorker>>>,
     /// Bounds concurrent isolated worker acquisitions/executions during burst fan-outs.
     isolated_permits: Arc<tokio::sync::Semaphore>,
-    jobs: Arc<std::sync::Mutex<HashMap<u32, Job>>>,
-    job_notify: Arc<tokio::sync::Notify>,
     spool: Arc<Spool>,
     next: Arc<AtomicU32>,
     next_job: Arc<AtomicU32>,
@@ -580,6 +714,18 @@ pub(crate) fn serve() -> ! {
 #[tool_router(router = tool_router)]
 impl Server {
     fn new() -> std::io::Result<Self> {
+        let isolated_limit = capacity("MAX_ISOLATED_WORKERS")?.unwrap_or(DEFAULT_MAX_ISOLATED);
+        let background_slots =
+            capacity("MAX_BACKGROUND_JOBS")?.map(|n| Arc::new(tokio::sync::Semaphore::new(n)));
+        let metrics = env_var_os("MCP_METRICS")
+            .map(|path| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+            })
+            .transpose()?
+            .map(|file| Arc::new(std::sync::Mutex::new(file)));
         let shell = std::env::current_exe()?;
         let base_temp = long_temp_dir().join("shill-mcp");
         sweep_dead_server_dirs(&base_temp);
@@ -628,14 +774,18 @@ impl Server {
             shell,
             dir,
             cwd_settled: Arc::new(cwd_settled_cell),
-            snapshot: Arc::new(std::sync::RwLock::new(initial_snapshot)),
-            startup_note: Arc::new(std::sync::Mutex::new(None)),
-            mutating_gate: Arc::new(tokio::sync::Mutex::new(())),
-            session_worker: Arc::new(tokio::sync::Mutex::new(None)),
+            default_session: Arc::new(Session::new(Arc::clone(&initial_snapshot), None)),
+            initial: Arc::new(std::sync::RwLock::new(initial_snapshot)),
+            sessions: Arc::default(),
+            leases: Arc::default(),
+            metrics,
+            isolated_limit,
+            startup_note: Arc::default(),
+            read_reserve: Arc::new(tokio::sync::Semaphore::new(READ_RESERVE)),
+            background_dispatch: Arc::new(tokio::sync::Semaphore::new(BACKGROUND_DISPATCH)),
+            background_slots,
             isolated_pool: Arc::new(tokio::sync::Mutex::new(Vec::new())),
-            isolated_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ISOLATED)),
-            jobs: Arc::default(),
-            job_notify: Arc::new(tokio::sync::Notify::new()),
+            isolated_permits: Arc::new(tokio::sync::Semaphore::new(isolated_limit)),
             spool,
             next: Arc::new(AtomicU32::new(1)),
             next_job: Arc::new(AtomicU32::new(1)),
@@ -645,9 +795,83 @@ impl Server {
         })
     }
 
+    fn sample(
+        &self,
+        queued: Instant,
+        lane: &'static str,
+        capacity: usize,
+        available: usize,
+    ) -> Option<WorkerSample<'_>> {
+        self.metrics.as_deref().map(|file| WorkerSample {
+            file,
+            queued,
+            lane,
+            capacity,
+            occupied: capacity - available,
+            admitted: Instant::now(),
+        })
+    }
+
+    fn session(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        name: Option<&str>,
+        create: bool,
+    ) -> Result<Arc<Session>, ErrorData> {
+        if let Some(value) = ctx.meta.get(LEASE_KEY) {
+            return value
+                .as_str()
+                .and_then(|id| lock_unpoisoned(&self.leases).get(id).cloned())
+                .ok_or_else(|| {
+                    ErrorData::invalid_params("unknown or released Codex connection lease", None)
+                });
+        }
+        let Some(name) = name else {
+            return Ok(Arc::clone(&self.default_session));
+        };
+        if name.trim().is_empty() || name.len() > 128 {
+            return Err(ErrorData::invalid_params(
+                "session must be nonblank and at most 128 bytes",
+                None,
+            ));
+        }
+        let mut sessions = lock_unpoisoned(&self.sessions);
+        if let Some(session) = sessions.get(name) {
+            return Ok(Arc::clone(session));
+        }
+        if !create {
+            return Err(ErrorData::invalid_params(
+                "unknown session; start it with bash",
+                None,
+            ));
+        }
+        if sessions.len() >= 64 {
+            return Err(ErrorData::invalid_params(
+                "maximum of 64 named sessions per server",
+                None,
+            ));
+        }
+        let initial = self.initial.read().unwrap_or_else(|e| e.into_inner());
+        let session = Arc::new(Session::new(Arc::clone(&initial), Some(name.to_owned())));
+        sessions.insert(name.to_owned(), Arc::clone(&session));
+        Ok(session)
+    }
+
     async fn shutdown(&self) {
-        if let Some(w) = self.session_worker.lock().await.take() {
-            w.tree.kill();
+        let mut sessions: Vec<_> = lock_unpoisoned(&self.sessions).values().cloned().collect();
+        sessions.extend(lock_unpoisoned(&self.leases).values().cloned());
+        sessions.push(Arc::clone(&self.default_session));
+        for session in sessions {
+            if let Some(w) = session.worker.lock().await.take() {
+                w.tree.kill();
+            }
+            let trees: Vec<_> = lock_unpoisoned(&session.jobs)
+                .values_mut()
+                .filter_map(|j| j.tree.take())
+                .collect();
+            for tree in trees {
+                tree.kill();
+            }
         }
         let pooled: Vec<WarmWorker> = {
             let mut guard = self.isolated_pool.lock().await;
@@ -656,19 +880,8 @@ impl Server {
         for w in pooled {
             w.tree.kill();
         }
-        let active_trees: Vec<Arc<tree::Tree>> = {
-            let mut jobs = lock_unpoisoned(&self.jobs);
-            jobs.values_mut().filter_map(|j| j.tree.take()).collect()
-        };
-        for t in active_trees {
-            t.kill();
-        }
         self.spool.cleanup();
         let _ = std::fs::remove_dir_all(&self.dir);
-    }
-
-    fn current_snapshot(&self) -> Arc<SessionSnapshot> {
-        Arc::clone(&self.snapshot.read().unwrap_or_else(|e| e.into_inner()))
     }
 
     fn take_startup_note(&self) -> String {
@@ -694,19 +907,39 @@ impl Server {
         let args = params.0;
         if let Some(refused) = reject_unknown_arguments(
             "bash",
-            "command, cwd, wait_ms, timeout_ms, run_in_background and is_daemon",
+            "session, command, cwd, wait_ms, timeout_ms, run_in_background and is_daemon",
             &["description"],
             &args.other,
         ) {
             return Ok(refused);
         }
         self.settle_cwd(&ctx).await;
+        let session = self.session(&ctx, args.session.as_deref(), true)?;
+        if session.lease_dir.is_none() {
+            return self.dispatch_bash(&session, args, ctx).await;
+        }
+        let _dispatch = session.dispatch.read().await;
+        tokio::select! {
+            biased;
+            () = session.closed() => Ok(CallToolResult::success(vec![ContentBlock::text("--- cancelled on lease release ---")])),
+            result = self.dispatch_bash(&session, args, ctx) => result,
+        }
+    }
+
+    async fn dispatch_bash(
+        &self,
+        session: &Arc<Session>,
+        args: BashArgs,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
         let hard_timeout = args
             .timeout_ms
             .map(|ms| Duration::from_millis(ms.clamp(1, MAX_TIMEOUT_MS)));
         if args.run_in_background {
             return self
                 .start_job(
+                    session,
+                    &ctx,
                     &args.command,
                     args.cwd.as_deref(),
                     args.is_daemon,
@@ -715,14 +948,12 @@ impl Server {
                 .await;
         }
 
-        let snap = self.current_snapshot();
+        let snap = session.current_snapshot();
         // Read-only commands (not shadowed by user functions/aliases) and explicit `cwd`-scoped
         // calls do not mutate session state, so they run concurrently on the isolated worker pool
-        // without waiting on `mutating_gate`.
-        let isolated = args.cwd.is_some()
-            || is_parallel_safe_readonly_with_defs(&args.command, &snap.defined_commands);
-
-        if isolated {
+        // without waiting on the session lock.
+        let readonly = is_parallel_safe_readonly_with_defs(&args.command, &snap.defined_commands);
+        if args.cwd.is_some() || readonly {
             let effective_cwd = match args.cwd.as_deref() {
                 Some(raw) => match resolve_cwd_override(&snap.cwd, raw) {
                     Ok(dir) => dir,
@@ -730,15 +961,29 @@ impl Server {
                 },
                 None => snap.cwd.clone(),
             };
-            let _permit = tokio::select! {
-                res = self.isolated_permits.acquire() => {
-                    res.map_err(|_| ErrorData::internal_error("shill: worker pool closed", None))?
-                }
-                () = ctx.ct.cancelled() => {
-                    return Ok(CallToolResult::success(vec![ContentBlock::text(
-                        "--- cancelled; the command was stopped ---",
-                    )]));
-                }
+            let queued = Instant::now();
+            let (permit, reserve) = tokio::select! {
+                biased;
+                () = ctx.ct.cancelled() => return Ok(cancelled_before_dispatch()),
+                res = self.isolated_permits.acquire() => (res, false),
+                res = self.read_reserve.acquire(), if readonly => (res, true),
+            };
+            let _permit =
+                permit.map_err(|_| ErrorData::internal_error("shill: worker pool closed", None))?;
+            let _sample = if reserve {
+                self.sample(
+                    queued,
+                    "read_reserve",
+                    READ_RESERVE,
+                    self.read_reserve.available_permits(),
+                )
+            } else {
+                self.sample(
+                    queued,
+                    "isolated",
+                    self.isolated_limit,
+                    self.isolated_permits.available_permits(),
+                )
             };
             let note = self.take_startup_note();
             let mut worker = self
@@ -747,6 +992,7 @@ impl Server {
                 .map_err(|e| io_error(&e))?;
             let (result, reusable) = self
                 .run_on_worker(
+                    session,
                     &mut worker,
                     &snap,
                     &args,
@@ -763,23 +1009,24 @@ impl Server {
             return Ok(result);
         }
 
-        // Serialized stateful session command: hold `mutating_gate` while running on the
-        // persistent session worker, without blocking concurrent isolated or background calls.
-        let _gate = self.mutating_gate.lock().await;
-        let snap = self.current_snapshot();
+        let queued = Instant::now();
+        let mut cached = tokio::select! {
+            biased;
+            () = ctx.ct.cancelled() => return Ok(cancelled_before_dispatch()),
+            guard = session.worker.lock() => guard,
+        };
+        let _sample = self.sample(queued, "stateful", 1, 0);
+        let snap = session.current_snapshot();
         let effective_cwd = snap.cwd.clone();
         let note = self.take_startup_note();
-
-        let mut worker = {
-            let cached = self.session_worker.lock().await.take();
-            match cached {
-                Some(w) => w,
-                None => self.spawn_warm_worker(&snap).map_err(|e| io_error(&e))?,
-            }
+        let mut worker = match cached.take() {
+            Some(w) => w,
+            None => self.spawn_warm_worker(&snap).map_err(|e| io_error(&e))?,
         };
 
         let (result, reusable) = self
             .run_on_worker(
+                session,
                 &mut worker,
                 &snap,
                 &args,
@@ -792,9 +1039,46 @@ impl Server {
             .await?;
 
         if reusable {
-            *self.session_worker.lock().await = Some(worker);
+            *cached = Some(worker);
         }
         Ok(result)
+    }
+
+    #[tool(
+        description = "Check jobs immediately without waiting. Reports running jobs and collects unread output and exit codes for finished jobs. Use instead of bash_wait with wait_ms: 0.",
+        annotations(
+            title = "Snapshot Bash jobs (shill)",
+            read_only_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn bash_snapshot(
+        &self,
+        params: Parameters<SnapshotArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let args = params.0;
+        if let Some(refused) = reject_unknown_arguments(
+            "bash_snapshot",
+            "session, ids and include_daemons",
+            &[],
+            &args.other,
+        ) {
+            return Ok(refused);
+        }
+        // Hosts can schedule by tool name before the server sees the arguments.
+        self.bash_wait(
+            Parameters(WaitArgs {
+                session: args.session,
+                ids: args.ids,
+                mode: None,
+                wait_ms: 0,
+                include_daemons: args.include_daemons,
+                other: args.other,
+            }),
+            ctx,
+        )
+        .await
     }
 
     #[tool(
@@ -813,16 +1097,17 @@ impl Server {
         let args = params.0;
         if let Some(refused) = reject_unknown_arguments(
             "bash_wait",
-            "ids, mode, wait_ms and include_daemons",
+            "session, ids, mode, wait_ms and include_daemons",
             &[],
             &args.other,
         ) {
             return Ok(refused);
         }
         let mode_all = matches!(args.mode.unwrap_or_default(), WaitMode::All);
+        let session = self.session(&ctx, args.session.as_deref(), false)?;
 
         let target_ids: Vec<u32> = {
-            let jobs = lock_unpoisoned(&self.jobs);
+            let jobs = lock_unpoisoned(&session.jobs);
             match args.ids {
                 Some(ref ids) if !ids.is_empty() => {
                     for &FlexibleJobId(id) in ids {
@@ -859,20 +1144,29 @@ impl Server {
             )]));
         }
 
+        // A single-job waiter need not wake on unrelated completions. The
+        // state is checked again after enabling the listener, including removal.
+        let wake = match target_ids.as_slice() {
+            [id] => lock_unpoisoned(&session.jobs).get(id).map_or_else(
+                || Arc::clone(&session.job_notify),
+                |job| Arc::clone(&job.done),
+            ),
+            _ => Arc::clone(&session.job_notify),
+        };
         let wait_started = Instant::now();
         let deadline = wait_started + Duration::from_millis(args.wait_ms.min(MAX_TIMEOUT_MS));
         let progress_token = ctx.meta.get_progress_token();
         let mut progress_tick = progress_interval();
 
         loop {
-            // Register the waiter BEFORE locking and inspecting `self.jobs` so a
+            // Register the waiter BEFORE locking and inspecting `session.jobs` so a
             // concurrent `notify_waiters()` cannot be lost between unlock and select.
-            let notified = self.job_notify.notified();
+            let notified = wake.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
             let (ready, running_count) = {
-                let jobs = lock_unpoisoned(&self.jobs);
+                let jobs = lock_unpoisoned(&session.jobs);
                 let mut done_count = 0usize;
                 let mut alive_count = 0usize;
                 for &id in &target_ids {
@@ -922,7 +1216,7 @@ impl Server {
 
         for id in target_ids {
             let io_lock = {
-                let jobs = lock_unpoisoned(&self.jobs);
+                let jobs = lock_unpoisoned(&session.jobs);
                 let Some(job) = jobs.get(&id) else {
                     continue;
                 };
@@ -937,7 +1231,7 @@ impl Server {
 
             let _io = io_lock.lock().await;
             let snap = {
-                let jobs = lock_unpoisoned(&self.jobs);
+                let jobs = lock_unpoisoned(&session.jobs);
                 let Some(job) = jobs.get(&id) else {
                     continue;
                 };
@@ -970,7 +1264,7 @@ impl Server {
             .unwrap_or_default();
 
             {
-                let mut jobs = lock_unpoisoned(&self.jobs);
+                let mut jobs = lock_unpoisoned(&session.jobs);
                 if let Some(job) = jobs.get_mut(&id) {
                     job.out_pos = job.out_pos.max(new_out_pos);
                     job.err_pos = job.err_pos.max(new_err_pos);
@@ -983,7 +1277,7 @@ impl Server {
         }
 
         if !ack_ids.is_empty() {
-            let mut jobs = lock_unpoisoned(&self.jobs);
+            let mut jobs = lock_unpoisoned(&session.jobs);
             evict_old_finished_jobs(&mut jobs);
             drop(jobs);
             self.spool.ack_jobs(&ack_ids);
@@ -1008,24 +1302,32 @@ impl Server {
     ) -> Result<CallToolResult, ErrorData> {
         let args = params.0;
         if let Some(refused) =
-            reject_unknown_arguments("bash_output", "id and wait_ms", &[], &args.other)
+            reject_unknown_arguments("bash_output", "session, id and wait_ms", &[], &args.other)
         {
             return Ok(refused);
         }
         let id = args.id.0;
+        let session = self.session(&ctx, args.session.as_deref(), false)?;
+        let wake = {
+            let jobs = lock_unpoisoned(&session.jobs);
+            let Some(job) = jobs.get(&id) else {
+                return Ok(unknown_job(id, &jobs));
+            };
+            Arc::clone(&job.done)
+        };
         let wait_started = Instant::now();
         let deadline = wait_started + Duration::from_millis(args.wait_ms.min(MAX_OUTPUT_WAIT_MS));
         let progress_token = ctx.meta.get_progress_token();
         let mut progress_tick = progress_interval();
 
         loop {
-            // Register BEFORE locking `self.jobs` so exit notifications aren't lost.
-            let notified = self.job_notify.notified();
+            // Register BEFORE locking `session.jobs` so exit notifications aren't lost.
+            let notified = wake.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
             let (io_lock, out_path, err_path, out_pos, err_pos, running) = {
-                let jobs = lock_unpoisoned(&self.jobs);
+                let jobs = lock_unpoisoned(&session.jobs);
                 let Some(job) = jobs.get(&id) else {
                     return Ok(unknown_job(id, &jobs));
                 };
@@ -1043,7 +1345,7 @@ impl Server {
             if !running || fresh || Instant::now() >= deadline {
                 let _io = io_lock.lock().await;
                 let snap = {
-                    let jobs = lock_unpoisoned(&self.jobs);
+                    let jobs = lock_unpoisoned(&session.jobs);
                     let Some(job) = jobs.get(&id) else {
                         return Ok(unknown_job(id, &jobs));
                     };
@@ -1084,7 +1386,7 @@ impl Server {
                 .unwrap_or_default();
 
                 {
-                    let mut jobs = lock_unpoisoned(&self.jobs);
+                    let mut jobs = lock_unpoisoned(&session.jobs);
                     if let Some(job) = jobs.get_mut(&id) {
                         job.out_pos = job.out_pos.max(new_out_pos);
                         job.err_pos = job.err_pos.max(new_err_pos);
@@ -1137,14 +1439,21 @@ impl Server {
             open_world_hint = false
         )
     )]
-    async fn bash_kill(&self, params: Parameters<KillArgs>) -> Result<CallToolResult, ErrorData> {
+    async fn bash_kill(
+        &self,
+        params: Parameters<KillArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
         let args = params.0;
-        if let Some(refused) = reject_unknown_arguments("bash_kill", "id", &[], &args.other) {
+        if let Some(refused) =
+            reject_unknown_arguments("bash_kill", "session, id", &[], &args.other)
+        {
             return Ok(refused);
         }
         let id = args.id.0;
+        let session = self.session(&ctx, args.session.as_deref(), false)?;
         let (was_running, tree_opt, io_lock, snap) = {
-            let mut jobs = lock_unpoisoned(&self.jobs);
+            let mut jobs = lock_unpoisoned(&session.jobs);
             let Some(job) = jobs.get_mut(&id) else {
                 return Ok(unknown_job(id, &jobs));
             };
@@ -1162,6 +1471,7 @@ impl Server {
                 err_pos: job.err_pos,
                 finished: job.finished,
             };
+            job.done.notify_waiters();
             jobs.remove(&id);
             (was_running, tree_opt, io_lock, snap)
         };
@@ -1174,7 +1484,7 @@ impl Server {
             .await;
         }
         self.spool.record_killed(id);
-        self.job_notify.notify_waiters();
+        session.job_notify.notify_waiters();
 
         // Wait for any in-flight `bash_output`/`bash_wait` read on this job to finish before
         // reading the tail and unlinking the output files.
@@ -1238,7 +1548,7 @@ impl Server {
                         return;
                     }
                 }
-                let cur_cwd = self.current_snapshot().cwd.clone();
+                let cur_cwd = self.default_session.current_snapshot().cwd.clone();
                 if is_no_projects_dir(&cur_cwd)
                     && let Some(home) =
                         std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
@@ -1262,7 +1572,11 @@ impl Server {
             *lock_unpoisoned(&self.startup_note) = Some(n);
         }
         let rev = self.next_rev.fetch_add(1, Ordering::Relaxed);
-        let mut guard = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .default_session
+            .snapshot
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         let updated = Arc::new(SessionSnapshot {
             rev,
             cwd: new_cwd.to_path_buf(),
@@ -1270,6 +1584,7 @@ impl Server {
             state: guard.state.clone(),
             defined_commands: guard.defined_commands.clone(),
         });
+        *self.initial.write().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&updated);
         *guard = updated;
         drop(guard);
         self.spool.set_cwd(new_cwd);
@@ -1330,6 +1645,7 @@ impl Server {
     #[allow(clippy::too_many_arguments)]
     async fn run_on_worker(
         &self,
+        session: &Arc<Session>,
         worker: &mut WarmWorker,
         snap: &SessionSnapshot,
         args: &BashArgs,
@@ -1340,7 +1656,7 @@ impl Server {
         ctx: &RequestContext<RoleServer>,
     ) -> Result<(CallToolResult, bool), ErrorData> {
         let n = self.next.fetch_add(1, Ordering::Relaxed);
-        let files = Files::new(&self.dir, n);
+        let files = Files::new(session.output_dir(self), n);
         let needs_sync = worker.synced_rev != snap.rev;
         let sync = needs_sync.then(|| WorkerSync {
             cwd: display_path(&snap.cwd),
@@ -1361,6 +1677,9 @@ impl Server {
             .map_err(|e| ErrorData::internal_error(format!("shill: {e}"), None))?;
         payload.push('\n');
 
+        if ctx.ct.is_cancelled() {
+            return Ok((cancelled_before_dispatch(), true));
+        }
         let started = Instant::now();
         // If a pooled worker died while idle, transparently respawn once and retry.
         let write_ok = if let Some(ref mut stdin) = worker.stdin {
@@ -1402,28 +1721,19 @@ impl Server {
         let progress_token = ctx.meta.get_progress_token();
         let mut progress_tick = progress_interval();
 
+        // Only detach once there is capacity. While waiting for a slot, keep
+        // servicing completion, cancellation, progress, and the hard deadline.
+        let promotion = async {
+            wait_until(wait_deadline).await;
+            match &self.background_slots {
+                Some(slots) if !args.is_daemon => Arc::clone(slots).acquire_owned().await.ok(),
+                _ => None,
+            }
+        };
+        tokio::pin!(promotion);
+        let hard_stop = wait_until(hard_deadline);
+        tokio::pin!(hard_stop);
         let outcome = loop {
-            let next_deadline = match (wait_deadline, hard_deadline) {
-                (Some(w), Some(h)) => {
-                    if h <= w {
-                        Some((h, true))
-                    } else {
-                        Some((w, false))
-                    }
-                }
-                (Some(w), None) => Some((w, false)),
-                (None, Some(h)) => Some((h, true)),
-                (None, None) => None,
-            };
-            let sleep_fut = async {
-                match next_deadline {
-                    Some((d, is_hard)) => {
-                        tokio::time::sleep_until(tokio::time::Instant::from_std(d)).await;
-                        is_hard
-                    }
-                    None => std::future::pending::<bool>().await,
-                }
-            };
             tokio::select! {
                 line_res = worker.stdout.next_line() => {
                     match line_res {
@@ -1438,8 +1748,12 @@ impl Server {
                         Ok(None) | Err(_) => break WorkerOutcome::WorkerExited,
                     }
                 }
-                is_hard = sleep_fut => {
-                    break if is_hard { WorkerOutcome::TimedOut } else { WorkerOutcome::Backgrounded };
+                () = &mut hard_stop => break WorkerOutcome::TimedOut,
+                slot = &mut promotion => {
+                    if hard_deadline.is_some_and(|d| Instant::now() >= d) {
+                        break WorkerOutcome::TimedOut;
+                    }
+                    break WorkerOutcome::Backgrounded(slot);
                 }
                 () = ctx.ct.cancelled() => break WorkerOutcome::Cancelled,
                 _ = progress_tick.tick(), if progress_token.is_some() => {
@@ -1451,14 +1765,12 @@ impl Server {
             }
         };
 
-        if matches!(outcome, WorkerOutcome::Backgrounded) {
+        if let WorkerOutcome::Backgrounded(slot) = outcome {
             let secs = started.elapsed().as_secs_f64();
-            let out_bytes = std::fs::read(&files.out).unwrap_or_default();
-            let err_bytes = std::fs::read(&files.err).unwrap_or_default();
-            let out_pos = out_bytes.len() as u64;
-            let err_pos = err_bytes.len() as u64;
-            let (out, _) = shape_stream(&out_bytes, &files.out, false);
-            let (err, _) = shape_stream(&err_bytes, &files.err, true);
+            let mut out_pos = 0;
+            let mut err_pos = 0;
+            let (out, _) = read_stream(&files.out, &mut out_pos, false);
+            let (err, _) = read_stream(&files.err, &mut err_pos, true);
 
             let dummy = self.spawn_warm_worker(snap).ok();
             let (detached_child, detached_tree, detached_stdout) = match dummy {
@@ -1475,19 +1787,23 @@ impl Server {
                     ));
                 }
             };
-            let id = self.register_background_job(BackgroundJobSpec {
-                child: Some(detached_child),
-                worker_stdout: detached_stdout,
-                tree: detached_tree,
-                command: args.command.clone(),
-                cwd: display_path(effective_cwd),
-                is_daemon: args.is_daemon,
-                started,
-                files,
-                out_pos,
-                err_pos,
-                hard_deadline,
-            });
+            let id = self.register_background_job(
+                session,
+                BackgroundJobSpec {
+                    slot,
+                    child: Some(detached_child),
+                    worker_stdout: detached_stdout,
+                    tree: detached_tree,
+                    command: args.command.clone(),
+                    cwd: display_path(effective_cwd),
+                    is_daemon: args.is_daemon,
+                    started,
+                    files,
+                    out_pos,
+                    err_pos,
+                    hard_deadline,
+                },
+            );
             let footer = format!(
                 "still running as background job {id} (after {secs:.1} s); wait with bash_wait, \
                  read with bash_output (id {id}), or stop with bash_kill"
@@ -1533,7 +1849,7 @@ impl Server {
                         worker.synced_rev = rev;
                         {
                             let mut guard =
-                                self.snapshot.write().unwrap_or_else(|e| e.into_inner());
+                                session.snapshot.write().unwrap_or_else(|e| e.into_inner());
                             *guard = Arc::new(SessionSnapshot {
                                 rev,
                                 cwd: valid_cwd.clone(),
@@ -1542,7 +1858,9 @@ impl Server {
                                 defined_commands: new_defs,
                             });
                         }
-                        self.spool.set_cwd(&valid_cwd);
+                        if session.name.is_none() {
+                            self.spool.set_cwd(&valid_cwd);
+                        }
                     } else {
                         worker.synced_rev = snap.rev;
                     }
@@ -1589,16 +1907,14 @@ impl Server {
                 let _ = tokio::time::timeout(Duration::from_secs(5), worker.child.wait()).await;
                 (Ended::Cancelled, false, effective_cwd.to_path_buf())
             }
-            WorkerOutcome::Backgrounded => unreachable!(),
+            WorkerOutcome::Backgrounded(_) => unreachable!(),
         };
 
         let secs = started.elapsed().as_secs_f64();
-        let out_bytes = std::fs::read(&files.out).unwrap_or_default();
-        let err_bytes = std::fs::read(&files.err).unwrap_or_default();
-        let out_len_read = out_bytes.len() as u64;
-        let err_len_read = err_bytes.len() as u64;
-        let (out, out_cut) = shape_stream(&out_bytes, &files.out, false);
-        let (err, err_cut) = shape_stream(&err_bytes, &files.err, true);
+        let mut out_len_read = 0;
+        let mut err_len_read = 0;
+        let (out, out_cut) = read_stream(&files.out, &mut out_len_read, false);
+        let (err, err_cut) = read_stream(&files.err, &mut err_len_read, true);
         let footer = match ended {
             Ended::Exited(code) => format!(
                 "exit {} · cwd {} · {secs:.1} s",
@@ -1639,19 +1955,23 @@ impl Server {
             if left > 0 {
                 let names = adopted_tree.remaining_names();
                 // Initialize cursors from bytes ALREADY returned in `text` (no gap!).
-                let id = self.register_background_job(BackgroundJobSpec {
-                    child: None,
-                    worker_stdout: None,
-                    tree: adopted_tree,
-                    command: args.command.clone(),
-                    cwd: display_path(&final_cwd),
-                    is_daemon: true,
-                    started,
-                    files,
-                    out_pos: out_len_read,
-                    err_pos: err_len_read,
-                    hard_deadline: None,
-                });
+                let id = self.register_background_job(
+                    session,
+                    BackgroundJobSpec {
+                        slot: None,
+                        child: None,
+                        worker_stdout: None,
+                        tree: adopted_tree,
+                        command: args.command.clone(),
+                        cwd: display_path(&final_cwd),
+                        is_daemon: true,
+                        started,
+                        files,
+                        out_pos: out_len_read,
+                        err_pos: err_len_read,
+                        hard_deadline: None,
+                    },
+                );
                 let who = if names.is_empty() {
                     String::new()
                 } else {
@@ -1678,12 +1998,14 @@ impl Server {
 
     async fn start_job(
         &self,
+        session: &Arc<Session>,
+        ctx: &RequestContext<RoleServer>,
         command: &str,
         cwd_override: Option<&str>,
         is_daemon: bool,
         hard_timeout: Option<Duration>,
     ) -> Result<CallToolResult, ErrorData> {
-        let snap = self.current_snapshot();
+        let snap = session.current_snapshot();
         let effective_cwd = match cwd_override {
             Some(raw) => match resolve_cwd_override(&snap.cwd, raw) {
                 Ok(dir) => dir,
@@ -1693,18 +2015,34 @@ impl Server {
         };
         let note = self.take_startup_note();
 
-        // Try reusing an already-warm isolated worker for near-instant background job launch!
+        let queued = Instant::now();
+        let _dispatch = tokio::select! {
+            biased;
+            () = ctx.ct.cancelled() => return Ok(cancelled_before_dispatch()),
+            permit = self.background_dispatch.acquire() =>
+                permit.map_err(|_| ErrorData::internal_error("shill: dispatch closed", None))?,
+        };
+        let _sample = self.sample(
+            queued,
+            "background_dispatch",
+            BACKGROUND_DISPATCH,
+            self.background_dispatch.available_permits(),
+        );
+        let slot = if let Some(slots) = &self.background_slots
+            && !is_daemon
+        {
+            let Ok(slot) = Arc::clone(slots).try_acquire_owned() else {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "SHILL_MAX_BACKGROUND_JOBS reached; wait for a job to finish before retrying",
+                )]));
+            };
+            Some(slot)
+        } else {
+            None
+        };
         let n = self.next.fetch_add(1, Ordering::Relaxed);
-        let files = Files::new(&self.dir, n);
-        let started = Instant::now();
+        let files = Files::new(session.output_dir(self), n);
         let cwd_str = display_path(&effective_cwd);
-        let hard_deadline = hard_timeout.map(|d| started + d);
-
-        let _permit = self
-            .isolated_permits
-            .acquire()
-            .await
-            .map_err(|_| ErrorData::internal_error("shill: worker pool closed", None))?;
         let mut worker = self
             .acquire_isolated_worker(&snap)
             .await
@@ -1725,6 +2063,11 @@ impl Server {
         let mut payload = serde_json::to_string(&req)
             .map_err(|e| ErrorData::internal_error(format!("shill: {e}"), None))?;
         payload.push('\n');
+        if ctx.ct.is_cancelled() {
+            return Ok(cancelled_before_dispatch());
+        }
+        let started = Instant::now();
+        let hard_deadline = hard_timeout.map(|d| started + d);
         let write_ok = if let Some(ref mut stdin) = worker.stdin {
             stdin.write_all(payload.as_bytes()).await.is_ok() && stdin.flush().await.is_ok()
         } else {
@@ -1758,30 +2101,35 @@ impl Server {
         // Keep stdout open so monitor_background_job reads the exact command exit code.
         drop(worker.stdin.take());
         let pid = worker.child.id().unwrap_or(0);
-        let id = self.register_background_job(BackgroundJobSpec {
-            child: Some(worker.child),
-            worker_stdout: Some(worker.stdout),
-            tree: worker.tree,
-            command: command.to_owned(),
-            cwd: cwd_str.clone(),
-            is_daemon,
-            started,
-            files,
-            out_pos: 0,
-            err_pos: 0,
-            hard_deadline,
-        });
+        let id = self.register_background_job(
+            session,
+            BackgroundJobSpec {
+                slot,
+                child: Some(worker.child),
+                worker_stdout: Some(worker.stdout),
+                tree: worker.tree,
+                command: command.to_owned(),
+                cwd: cwd_str.clone(),
+                is_daemon,
+                started,
+                files,
+                out_pos: 0,
+                err_pos: 0,
+                hard_deadline,
+            },
+        );
         Ok(CallToolResult::success(vec![ContentBlock::text(format!(
             "{note}started background job {id} (pid {pid}) in {cwd_str}; wait with bash_wait, \
              read output with bash_output (id {id}), stop with bash_kill"
         ))]))
     }
 
-    fn register_background_job(&self, spec: BackgroundJobSpec) -> u32 {
+    fn register_background_job(&self, session: &Arc<Session>, spec: BackgroundJobSpec) -> u32 {
         let id = self.next_job.fetch_add(1, Ordering::Relaxed);
         let job = Job {
             tree: Some(Arc::clone(&spec.tree)),
             io_lock: Arc::new(tokio::sync::Mutex::new(())),
+            done: Arc::default(),
             command: spec.command.clone(),
             is_daemon: spec.is_daemon,
             started: spec.started,
@@ -1794,8 +2142,9 @@ impl Server {
             reported_finished: false,
             killed: false,
         };
-        lock_unpoisoned(&self.jobs).insert(id, job);
+        lock_unpoisoned(&session.jobs).insert(id, job);
         self.spool.record_started(ActiveJobRecord {
+            session: session.name.clone(),
             id,
             command: spec.command.clone(),
             cwd: spec.cwd.clone(),
@@ -1803,11 +2152,11 @@ impl Server {
             started_unix_ms: unix_ms_now(),
         });
 
-        let jobs_ref = Arc::clone(&self.jobs);
-        let notify_ref = Arc::clone(&self.job_notify);
-        let spool_ref = Arc::clone(&self.spool);
         tokio::spawn(monitor_background_job(
-            id, spec, jobs_ref, notify_ref, spool_ref,
+            id,
+            spec,
+            Arc::clone(session),
+            self.clone(),
         ));
         id
     }
@@ -1816,21 +2165,86 @@ impl Server {
 enum WorkerOutcome {
     Completed(WorkerResponse),
     WorkerExited,
-    Backgrounded,
+    Backgrounded(Option<tokio::sync::OwnedSemaphorePermit>),
     TimedOut,
     Cancelled,
 }
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Server {
+    async fn on_custom_request(
+        &self,
+        request: rmcp::model::CustomRequest,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::CustomResult, ErrorData> {
+        let open = match request.method.as_str() {
+            "codex/connection/open" => true,
+            "codex/connection/release" => false,
+            _ => {
+                return Err(ErrorData::new(
+                    rmcp::model::ErrorCode::METHOD_NOT_FOUND,
+                    request.method,
+                    None,
+                ));
+            }
+        };
+        let id = request
+            .params
+            .as_ref()
+            .and_then(|p| p.get("leaseId"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty() && s.len() <= 128)
+            .ok_or_else(|| ErrorData::invalid_params("expected nonempty leaseId", None))?;
+        if open {
+            self.settle_cwd(&ctx).await;
+            let mut leases = lock_unpoisoned(&self.leases);
+            if !leases.contains_key(id) {
+                let initial = self.initial.read().unwrap_or_else(|e| e.into_inner());
+                let mut session = Session::new(Arc::clone(&initial), Some(id.to_owned()));
+                let dir = self.dir.join(format!(
+                    "lease-{}",
+                    self.next.fetch_add(1, Ordering::Relaxed)
+                ));
+                std::fs::create_dir(&dir).map_err(|e| io_error(&e))?;
+                session.lease_dir = Some(dir);
+                leases.insert(id.to_owned(), Arc::new(session));
+            }
+        } else {
+            let removed = lock_unpoisoned(&self.leases).remove(id);
+            if let Some(session) = removed {
+                session.released.send_replace(true);
+                // Drain dispatch and adoption before removing jobs. In-flight calls
+                // observe release even while blocked on worker capacity.
+                let _guard = session.dispatch.write().await;
+                if let Some(worker) = session.worker.lock().await.take() {
+                    worker.tree.kill();
+                }
+                let jobs = std::mem::take(&mut *lock_unpoisoned(&session.jobs));
+                for job in jobs.values() {
+                    if let Some(tree) = &job.tree {
+                        tree.kill();
+                    }
+                    job.done.notify_waiters();
+                }
+                session.job_notify.notify_waiters();
+                self.spool.release_jobs(&jobs.keys().copied().collect());
+            }
+        }
+        Ok(rmcp::model::CustomResult::new(serde_json::json!({})))
+    }
+
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        let mut capabilities = ServerCapabilities::builder().enable_tools().build();
+        capabilities.extensions =
+            Some([("codex/connection-lease".to_owned(), Default::default())].into());
+        ServerConfig::new(capabilities)
             .with_server_info(Implementation::new("shill", env!("CARGO_PKG_VERSION")))
             .with_instructions(self.instructions.clone())
     }
 }
 
 struct BackgroundJobSpec {
+    slot: Option<tokio::sync::OwnedSemaphorePermit>,
     child: Option<tokio::process::Child>,
     worker_stdout: Option<tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>>,
     tree: Arc<tree::Tree>,
@@ -1847,11 +2261,11 @@ struct BackgroundJobSpec {
 async fn monitor_background_job(
     id: u32,
     spec: BackgroundJobSpec,
-    jobs_ref: Arc<std::sync::Mutex<HashMap<u32, Job>>>,
-    notify_ref: Arc<tokio::sync::Notify>,
-    spool_ref: Arc<Spool>,
+    session: Arc<Session>,
+    server: Server,
 ) {
     let BackgroundJobSpec {
+        slot,
         child,
         worker_stdout,
         tree,
@@ -1869,6 +2283,7 @@ async fn monitor_background_job(
     let mut exit_code: Option<i32> = None;
     let mut worker_error: Option<String> = None;
 
+    let mut worker_replied = false;
     if let Some(mut lines) = worker_stdout {
         let line_res = match hard_deadline {
             Some(d) => {
@@ -1882,6 +2297,7 @@ async fn monitor_background_job(
         match line_res {
             Some(Ok(Some(line))) => {
                 if let Ok(resp) = serde_json::from_str::<WorkerResponse>(&line) {
+                    worker_replied = true;
                     exit_code = Some(resp.exit_code);
                     worker_error = resp.error;
                 }
@@ -1925,8 +2341,45 @@ async fn monitor_background_job(
         }
     }
 
-    // Wait for any remaining descendants in the Job Object using event-driven IOCP on Windows.
-    while tree.remaining() > 0 {
+    // A normal background command can leave a compiler helper behind just
+    // like a foreground command. Keep the original logs with the command and
+    // give the remaining tree its own killable daemon ID. Explicit daemons
+    // and hard deadlines continue to cover the lifetime of the whole tree.
+    let daemon_id = if worker_replied
+        && !is_daemon
+        && hard_deadline.is_none()
+        && tree.remaining() > 0
+        && lock_unpoisoned(&session.jobs).contains_key(&id)
+    {
+        let _dispatch = session.dispatch.read().await;
+        if *session.released.borrow() {
+            return;
+        }
+        let names = tree.remaining_names().join(", ");
+        Some(server.register_background_job(
+            &session,
+            BackgroundJobSpec {
+                slot: None,
+                child: None,
+                worker_stdout: None,
+                tree: Arc::clone(&tree),
+                command: format!("descendants of job {id} ({names})"),
+                cwd: cwd.clone(),
+                is_daemon: true,
+                started: Instant::now(),
+                files: Files::new(
+                    session.output_dir(&server),
+                    server.next.fetch_add(1, Ordering::Relaxed),
+                ),
+                out_pos: 0,
+                err_pos: 0,
+                hard_deadline: None,
+            },
+        ))
+    } else {
+        None
+    };
+    while daemon_id.is_none() && tree.remaining() > 0 {
         if let Some(d) = hard_deadline
             && Instant::now() >= d
         {
@@ -1935,7 +2388,7 @@ async fn monitor_background_job(
             break;
         }
         // Stop waiting if the job was explicitly killed/removed by `bash_kill`.
-        if !lock_unpoisoned(&jobs_ref).contains_key(&id) {
+        if !lock_unpoisoned(&session.jobs).contains_key(&id) {
             // `bash_kill` owns deleting `out` and `err`; only remove non-output scratch files.
             files.remove(true, true);
             return;
@@ -1958,11 +2411,12 @@ async fn monitor_background_job(
         }
     }
 
+    drop(slot);
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     files.remove(true, true);
 
-    if !lock_unpoisoned(&jobs_ref).contains_key(&id) {
-        notify_ref.notify_waiters();
+    if !lock_unpoisoned(&session.jobs).contains_key(&id) {
+        session.job_notify.notify_waiters();
         return;
     }
 
@@ -1984,11 +2438,13 @@ async fn monitor_background_job(
     .await
     .unwrap_or_default();
 
-    let still_present = lock_unpoisoned(&jobs_ref).contains_key(&id);
+    // Release waits for completion publication before clearing the lease from the spool.
+    let _dispatch = session.dispatch.read().await;
+    let still_present = lock_unpoisoned(&session.jobs).contains_key(&id);
     if still_present {
         // Publish to spool BEFORE setting `job.finished` so a concurrent `bash_wait` /
         // `bash_output` cannot race ahead of `record_completed`.
-        spool_ref.record_completed(CompletedJobInput {
+        server.spool.record_completed(CompletedJobInput {
             id,
             command,
             cwd,
@@ -1997,19 +2453,21 @@ async fn monitor_background_job(
             duration_ms,
             output_tail,
         });
-        let mut jobs = lock_unpoisoned(&jobs_ref);
+        let mut jobs = lock_unpoisoned(&session.jobs);
         if let Some(job) = jobs.get_mut(&id) {
             job.finished = Some(FinishedInfo {
                 exit_code,
                 timed_out,
                 duration_ms,
+                daemon_id,
             });
             job.finished_at = Some(Instant::now());
-            // Release the Job Object handle immediately now that all processes have exited.
+            // Any adopted descendants now have their own job entry.
             job.tree = None;
+            job.done.notify_waiters();
         }
     }
-    notify_ref.notify_waiters();
+    session.job_notify.notify_waiters();
 }
 
 /// Removes temp directories left behind by previous `shill --mcp` servers whose PIDs
@@ -2059,6 +2517,13 @@ fn evict_old_finished_jobs(jobs: &mut HashMap<u32, Job>) {
             let _ = std::fs::remove_file(&old.out);
             let _ = std::fs::remove_file(&old.err);
         }
+    }
+}
+
+async fn wait_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(tokio::time::Instant::from_std(d)).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -2320,7 +2785,7 @@ fn resolve_cwd_override(base: &Path, raw: &str) -> Result<PathBuf, String> {
 
 /// Conservative classifier for single-line read-only commands that cannot mutate shell
 /// session state or project files, so parallel MCP calls can run concurrently without
-/// serializing behind `mutating_gate`.
+/// serializing behind the session lock.
 #[cfg(test)]
 fn is_parallel_safe_readonly(command: &str) -> bool {
     is_parallel_safe_readonly_with_defs(command, &HashSet::new())
@@ -2614,7 +3079,7 @@ fn read_tail_bytes(path: &Path, max_bytes: u64) -> Vec<u8> {
         let _ = f.seek(SeekFrom::Start(len - max_bytes));
     }
     let mut buf = Vec::new();
-    let _ = f.read_to_end(&mut buf);
+    let _ = f.take(max_bytes).read_to_end(&mut buf);
     // Avoid splitting a multi-byte UTF-8 sequence when seeking mid-file.
     if seeked {
         let skip = buf
@@ -2752,11 +3217,9 @@ fn format_job_new_output(
     out_pos: &mut u64,
     err_pos: &mut u64,
 ) -> String {
-    let out = read_from(out_path, out_pos);
-    let err = read_from(err_path, err_pos);
-    let (out, _) = shape_stream(&out, out_path, false);
-    let (err, _) = shape_stream(&err, err_path, true);
-    let state = match finished {
+    let (out, _) = read_stream(out_path, out_pos, false);
+    let (err, _) = read_stream(err_path, err_pos, true);
+    let mut state = match finished {
         None => format!("running for {} s", started.elapsed().as_secs()),
         Some(info) if info.timed_out => {
             format!("timed out after {:.1} s", info.duration_ms as f64 / 1000.0)
@@ -2769,19 +3232,76 @@ fn format_job_new_output(
             None => format!("ended ({:.1} s)", info.duration_ms as f64 / 1000.0),
         },
     };
+    if let Some(id) = finished.and_then(|info| info.daemon_id) {
+        let _ = write!(state, ", remaining processes tracked as daemon job {id}");
+    }
     let command: String = command.chars().take(80).collect();
     report(&out, &err, &format!("job: {command} · {state}"))
 }
 
-fn read_from(path: &Path, pos: &mut u64) -> Vec<u8> {
-    let mut buf = Vec::new();
-    if let Ok(mut f) = std::fs::File::open(path)
-        && f.seek(SeekFrom::Start(*pos)).is_ok()
-        && f.read_to_end(&mut buf).is_ok()
-    {
-        *pos += buf.len() as u64;
+// Snapshot the end before reading. Appends during a read belong to the next call.
+// Sample at most four UTF-8 bytes per displayed character on each side.
+fn read_stream(path: &Path, pos: &mut u64, stderr: bool) -> (String, bool) {
+    fn read(path: &Path, pos: &mut u64, stderr: bool) -> std::io::Result<(String, bool)> {
+        let mut file = std::fs::File::open(path)?;
+        let end = file.metadata()?.len();
+        let len = end.saturating_sub(*pos);
+        if len == 0 {
+            return Ok((String::new(), false));
+        }
+        file.seek(SeekFrom::Start(*pos))?;
+        const HEAD: usize = 4 * SHOWN_HEAD;
+        const TAIL: usize = 4 * SHOWN_TAIL;
+        let result = if len <= (HEAD + TAIL) as u64 {
+            let mut bytes = vec![0; usize::try_from(len).unwrap_or_default()];
+            file.read_exact(&mut bytes)?;
+            shape_stream(&bytes, path, stderr)
+        } else {
+            let mut head = vec![0; HEAD];
+            let mut tail = vec![0; TAIL];
+            file.read_exact(&mut head)?;
+            file.seek(SeekFrom::Start(end - TAIL as u64))?;
+            file.read_exact(&mut tail)?;
+            // Avoid switching the whole sample to a legacy encoding at a split UTF-8 character.
+            if let Err(e) = std::str::from_utf8(&head)
+                && e.error_len().is_none()
+            {
+                head.truncate(e.valid_up_to());
+            }
+            let skip = tail
+                .iter()
+                .take(3)
+                .take_while(|b| **b & 0xc0 == 0x80)
+                .count();
+            let head: String = clean_output(&head, stderr)
+                .chars()
+                .take(SHOWN_HEAD)
+                .collect();
+            let tail = clean_output(&tail[skip..], stderr);
+            let start = tail
+                .char_indices()
+                .rev()
+                .nth(SHOWN_TAIL - 1)
+                .map_or(0, |(i, _)| i);
+            (
+                format!(
+                    "{head}\n[... output truncated; full output is in {} ...]\n{}",
+                    display_path(path),
+                    &tail[start..]
+                ),
+                true,
+            )
+        };
+        *pos = end;
+        Ok(result)
     }
-    buf
+    read(path, pos, stderr).unwrap_or_default()
+}
+
+fn cancelled_before_dispatch() -> CallToolResult {
+    CallToolResult::success(vec![ContentBlock::text(
+        "--- cancelled before dispatch ---",
+    )])
 }
 
 fn io_error(e: &std::io::Error) -> ErrorData {
@@ -2884,6 +3404,29 @@ mod tests {
                 ("中文".into(), "ok".into()),
             ]
         );
+    }
+
+    #[test]
+    fn large_stream_samples_both_ends_and_advances_once() {
+        use std::io::Write as _;
+        let path = long_temp_dir().join(format!(
+            "shill-stream-{}-{}",
+            std::process::id(),
+            unix_ms_now()
+        ));
+        let mut file = std::fs::File::create(&path).unwrap();
+        let data = format!("start{}end", "界".repeat(100_000));
+        file.write_all(data.as_bytes()).unwrap();
+        let mut pos = 0;
+        let (text, cut) = read_stream(&path, &mut pos, false);
+        assert!(cut && text.starts_with("start界") && text.ends_with("界end"));
+        assert!(!text.contains('�'));
+        assert_eq!(pos, data.len() as u64);
+        file.write_all(b"next").unwrap();
+        assert_eq!(read_stream(&path, &mut pos, false), ("next".into(), false));
+        assert!(read_stream(&path, &mut pos, false).0.is_empty());
+        drop(file);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
